@@ -8,6 +8,7 @@ local GR = _G.GatherRoutes
 
 BINDING_HEADER_GATHERROUTES = "GatherRoutes"
 BINDING_NAME_GATHERROUTES_SKIP = "Skip to next node"
+BINDING_NAME_GATHERROUTES_BACK = "Back to previous node"
 BINDING_NAME_GATHERROUTES_REVERSE = "Reverse route direction"
 BINDING_NAME_GATHERROUTES_SYNC = "Target nearest node"
 
@@ -123,6 +124,16 @@ local options = {
 					min = 5, max = 30, step = 1,
 					get = function() return P().arriveDistance end,
 					set = function(_, v) P().arriveDistance = v end,
+				},
+				detect = {
+					type = "toggle", order = 4.5, width = "full", name = "Detect nodes (move on when a node isn't there)",
+					desc = "Uses the game's soft-target interact to see whether a mining node is at the spot once you're "
+						.. "within ~9 yd; if nothing is there the arrow moves on after a second. Turns on soft-target "
+						.. "interact (range 15, all around); turning this off restores your previous settings. "
+						.. "Without it the arrow still moves on when you pass or ride past a spot.",
+					disabled = function() return not GR.detectionReady end,
+					get = function() return P().detectNodes end,
+					set = function(_, v) P().detectNodes = v; GR:ApplyDetectionCVars() end,
 				},
 				reset = {
 					type = "execute", order = 5, name = "Reset position",

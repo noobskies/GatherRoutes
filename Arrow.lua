@@ -25,10 +25,123 @@ local GatherMate, HBD
 local GATHER_MATCH = 15   -- yards: a mined node this close to a stop counts as that stop
 local LEAVE_EXTRA = 10    -- yards beyond arriveDistance before "passed" triggers
 local SAME_SPOT = 5       -- yards: stops this close to a mined node are the same spawn point
+local TIE_SLACK = 3       -- yards: a mined spot this much nearer another stop still counts for the target
+local LOOKAHEAD = 3       -- standing on any of the next N stops jumps the target there
+local JUMP_RADIUS = 5     -- yards: "standing on" a later stop
+local JUMP_AWAY = 3       -- yards back out from the closest approach = no longer approaching
+local STILL_APPROACHING = 1.5 -- seconds: distance to the target improved this recently = approaching
+local VEER = 15           -- yards: drifted this far back out from the closest approach = left it
+local CATCHUP = 10        -- after leaving a target unreached, look this many stops ahead for the nearest
+-- yards from the recorded spot within which soft-interact (range 15) must see the node.
+-- GM2 records your position when you mined, up to ~5 yd from the node: 9 + 5 < 15.
+local DETECT_RANGE = 9
+local ABSENT_DELAY = 1.0  -- seconds with nothing soft-targeted in range = node is not there
 local UPDATE_INTERVAL = 0.05
 local ARROW_ATLAS = "Navigation-Tracked-Arrow"
 
 GR.target = nil
+
+---------------------------------------------------------------------------
+-- Node detection via soft-target interact
+-- Addons cannot enumerate world objects. The soft-interact system, however, picks the
+-- nearest interactable object (within SoftTargetInteractRange) and fires
+-- PLAYER_SOFT_INTERACT_CHANGED(oldGUID, newGUID). A GameObject GUID carries the object
+-- ID: "GameObject-0-server-instance-zoneUID-objectID-spawnUID". Angleur uses the same
+-- event on Forever for fishing bobbers.
+-- Seed list = classic mining vein object IDs; IDs are also learned whenever a node is
+-- mined while soft-targeted (db.global.learnedObjects), which covers Forever additions.
+---------------------------------------------------------------------------
+local MINING_OBJECTS = {
+	[1731] = true, [2055] = true, [3763] = true, [103713] = true, [181248] = true, -- Copper Vein
+	[1732] = true, [2054] = true, [3764] = true, [103711] = true, [181249] = true, -- Tin Vein
+	[1733] = true, [105569] = true,                                                -- Silver Vein
+	[1734] = true, [150080] = true, [181109] = true,                               -- Gold Vein
+	[1735] = true,                                                                 -- Iron Deposit
+	[2040] = true, [150079] = true, [176645] = true,                               -- Mithril Deposit
+	[2047] = true, [150081] = true, [181108] = true,                               -- Truesilver Deposit
+	[165658] = true,                                                               -- Dark Iron Deposit
+	[324] = true, [150082] = true, [176643] = true,                                -- Small Thorium Vein
+	[175404] = true,                                                               -- Rich Thorium Vein
+	[1610] = true, [1667] = true,                                                  -- Incendicite Mineral Vein
+	[2653] = true,                                                                 -- Lesser Bloodstone Deposit
+	[19903] = true,                                                                -- Indurium Mineral Vein
+	[73940] = true, [73941] = true, [123309] = true, [123310] = true,              -- Ooze Covered Silver/Gold/Truesilver/Mithril
+	[123848] = true, [177388] = true,                                              -- Ooze Covered Thorium / Rich Thorium
+	[180215] = true,                                                               -- Hakkari Thorium Vein
+}
+
+-- soft-interact target settings needed for detection (Angleur uses the same values)
+local DETECT_CVARS = {
+	SoftTargetInteract = "3",       -- always (not only with a gamepad)
+	SoftTargetInteractRange = "15", -- yards
+	SoftTargetInteractArc = "2",    -- all around the player, not just in front
+}
+
+local soft = { guid = nil, unknown = false } -- current soft-interact target
+local lastObj = { id = nil, time = 0 }        -- last GameObject that was soft-targeted
+
+local function objectIDFromGUID(guid)
+	if type(guid) ~= "string" then return nil end
+	local kind, _, _, _, _, id = strsplit("-", guid)
+	if kind ~= "GameObject" then return nil end
+	return tonumber(id)
+end
+
+function GR:IsMiningObject(id)
+	return id ~= nil and (MINING_OBJECTS[id] or self.db.global.learnedObjects[id]) and true or false
+end
+
+function GR:DetectionAvailable()
+	return C_CVar and C_CVar.GetCVar and C_CVar.GetCVar("SoftTargetInteract") ~= nil
+end
+
+-- Set (or restore) the soft-interact CVars. Originals are kept in db.global.savedCVars.
+function GR:ApplyDetectionCVars()
+	if not self:DetectionAvailable() then return end
+	local g = self.db.global
+	if self.db.profile.detectNodes then
+		local changed = false
+		g.savedCVars = g.savedCVars or {}
+		for name, want in pairs(DETECT_CVARS) do
+			local cur = C_CVar.GetCVar(name)
+			if cur ~= nil then
+				if g.savedCVars[name] == nil then g.savedCVars[name] = cur end
+				local keep = (name == "SoftTargetInteractRange") and (tonumber(cur) or 0) >= tonumber(want)
+				if cur ~= want and not keep then
+					C_CVar.SetCVar(name, want)
+					changed = true
+				end
+			end
+		end
+		if changed and not g.detectNoticeShown then
+			g.detectNoticeShown = true
+			self:Print("Node detection enabled: soft-target interact is now on (range 15, all around). "
+				.. "Turn off 'Detect nodes' in /groutes config to restore your previous settings.")
+		end
+	elseif g.savedCVars then
+		for name, value in pairs(g.savedCVars) do C_CVar.SetCVar(name, value) end
+		g.savedCVars = nil
+	end
+end
+
+local function onSoftInteractChanged(_, _, _, newTarget)
+	if type(issecretvalue) == "function" and newTarget ~= nil and issecretvalue(newTarget) then
+		soft.guid, soft.unknown = nil, true -- hidden from addons: can't tell, don't conclude "empty"
+		return
+	end
+	soft.guid, soft.unknown = newTarget, false
+	local id = objectIDFromGUID(newTarget)
+	if id then lastObj.id, lastObj.time = id, GetTime() end
+end
+
+-- Presence of a mining node right now: "present", "absent" (nothing soft-targeted) or "unknown".
+local function softState()
+	if not GR.detectionReady or not GR.db.profile.detectNodes or soft.unknown then return "unknown" end
+	if soft.guid == nil then return "absent" end
+	local id = objectIDFromGUID(soft.guid)
+	if GR:IsMiningObject(id) then return "present" end
+	return "unknown" -- an NPC, a chest, an herb... could be hiding the node from the soft target
+end
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -75,6 +188,7 @@ function GR:SetTargetIndex(index)
 	local s = route.stops[t.index]
 	t.coord, t.x, t.y, t.reached = s.coord, s.x, s.y, false
 	t.wx = nil -- world coords recomputed lazily
+	t.minDist, t.absentSince, t.state, t.seen = nil, nil, nil, false
 	notifyTargetChanged()
 end
 
@@ -144,22 +258,26 @@ end
 
 -- Called from Route.lua's GatherMate2NodeAdded handler (player gathered something).
 function GR:OnNodeGathered(zone, coord)
+	-- learn the object ID of what we just mined (it was soft-targeted while we worked it)
+	if lastObj.id and GetTime() - lastObj.time < 6 and not self:IsMiningObject(lastObj.id) then
+		self.db.global.learnedObjects[lastObj.id] = true
+	end
 	local t, route = self.target, currentRoute()
 	if not t or not route or t.zone ~= zone then return end
 	local w, h = zoneYards(zone)
 	if not w then return end
 	local gx, gy = GatherMate:DecodeLoc(coord)
-	-- prefer the target itself, otherwise the nearest stop within range
-	local best, bestD
+	-- the stop nearest to where we mined (GM2 records the player's position, a few yards from
+	-- the node); the target wins near-ties so a slightly off recording still counts for it
+	local best, bestD, targetD
 	for i, s in ipairs(route.stops) do
 		local dx, dy = (s.x - gx) * w, (s.y - gy) * h
 		local d = sqrt(dx * dx + dy * dy)
-		if d <= GATHER_MATCH and (i == t.index or not bestD or d < bestD) then
-			best, bestD = i, d
-			if i == t.index then break end
-		end
+		if i == t.index then targetD = d end
+		if d <= GATHER_MATCH and (not bestD or d < bestD) then best, bestD = i, d end
 	end
 	if not best then return end
+	if targetD and targetD <= GATHER_MATCH and targetD <= bestD + TIE_SLACK then best = t.index end
 	-- stops recorded at the same spot (shared spawn point of two ore types) were this one node
 	local n, k = #route.stops, best + t.dir
 	for _ = 1, n - 1 do
@@ -305,6 +423,106 @@ local function createPanel()
 	panel:Hide()
 end
 
+-- Distance (yards) from the player's world position to route stop i, or nil.
+local function stopDistance(route, zone, i, px, py)
+	local s = route.stops[i]
+	local x, y = HBD:GetWorldCoordinatesFromZone(s.x, s.y, zone)
+	if not x then return nil end
+	local dx, dy = px - x, py - y
+	return sqrt(dx * dx + dy * dy)
+end
+
+--[[
+	Decide whether to move the target on. Returns true if it advanced (the caller stops,
+	because SetTargetIndex already redrew the panel). Rules, in order:
+	1. Detection: within DETECT_RANGE of the spot, soft-interact sees nothing for
+	   ABSENT_DELAY -> the node isn't there -> next. A soft-targeted mining node -> "present"
+	   (shown on the panel; it only cancels the empty-spot skip, since it may be a neighbour).
+	2. Jump ahead: not at the target and no longer approaching it, but within JUMP_RADIUS of
+	   one of the next LOOKAHEAD stops -> target it (you're following the route your own way).
+	3. Passed: after reaching the target, moved LEAVE_EXTRA beyond arriveDistance, or at
+	   least as close to the following stop (<=, so same-spot duplicates pass too).
+	4. Catch up: never reached, but drifted VEER yards back out from the closest approach
+	   (saw it was empty and rode on, or farmed your own way): jump to the nearest of the
+	   next CATCHUP stops if it is closer than the target.
+]]
+function GR:EvaluateAdvance(t, route, zone, px, py, dist)
+	local n = #route.stops
+	local arrive = self.db.profile.arriveDistance
+	local now = GetTime()
+	if not t.minDist or dist < t.minDist then t.minDist, t.minTime = dist, now end
+	if dist <= arrive then t.reached = true end
+	-- still closing in on the target (distance improved recently, not drifted back out)?
+	local approaching = (now - t.minTime) < STILL_APPROACHING and dist - t.minDist <= JUMP_AWAY
+
+	-- 1. detection. t.seen is sticky for this target so the state doesn't flicker at the edge
+	-- of DETECT_RANGE (a neighbour drifting in and out of soft-target range)
+	t.state = t.seen and "present" or nil
+	if dist <= DETECT_RANGE and self.db.profile.detectNodes then
+		local s = softState()
+		if s == "present" then
+			t.state, t.seen, t.absentSince = "present", true, nil
+		elseif s == "absent" then
+			t.absentSince = t.absentSince or now
+			if now - t.absentSince >= ABSENT_DELAY then
+				self:SkipTarget(1)
+				return true
+			end
+			t.state = "checking"
+		else
+			t.absentSince = nil
+		end
+	else
+		t.absentSince = nil
+	end
+	-- "present" only means *a* mining node is soft-targeted (it may be a neighbour), so it
+	-- just stops the empty-spot skip above; moving on (below) still works once you clearly do
+	if n < 2 then return false end
+
+	-- 2. jump ahead: standing on a later stop while the target was never reached and you're no
+	-- longer closing in on it (the path to a node can brush past the one after it; once the
+	-- target is reached, rule 3 moves on, so a zig-zag route can't skip the stop in between)
+	if not t.reached and dist > arrive and not approaching then
+		for k = 1, math.min(LOOKAHEAD, n - 1) do
+			local i = wrap(t.index + k * t.dir, n)
+			local d = stopDistance(route, zone, i, px, py)
+			if d and d <= JUMP_RADIUS then
+				self:SetTargetIndex(i)
+				return true
+			end
+		end
+	end
+
+	-- 3. passed: reached it, then walked away or toward the following stop
+	-- (while a node is soft-targeted and you're at the spot, only walking away counts: in a
+	-- dense cluster you can be nearer the following stop while still going for this node)
+	if t.reached then
+		local holding = t.state == "present" and dist <= arrive
+		local nd = not holding and stopDistance(route, zone, wrap(t.index + t.dir, n), px, py)
+		if dist > arrive + LEAVE_EXTRA or (nd and nd <= dist) then
+			self:SkipTarget(1)
+			return true
+		end
+		return false
+	end
+
+	-- 4. catch up: never reached, and clearly left it (VEER yards beyond the closest approach):
+	-- target the nearest of the next CATCHUP stops if it is closer than this one
+	if dist - t.minDist > VEER then
+		local bestI, bestD
+		for k = 1, math.min(CATCHUP, n - 1) do
+			local i = wrap(t.index + k * t.dir, n)
+			local d = stopDistance(route, zone, i, px, py)
+			if d and (not bestD or d < bestD) then bestI, bestD = i, d end
+		end
+		if bestI and bestD <= dist then
+			self:SetTargetIndex(bestI)
+			return true
+		end
+	end
+	return false
+end
+
 -- Recompute the arrow (throttled from OnUpdate; force = immediate).
 function GR:UpdateArrowPanel(force)
 	if not panel then return end
@@ -344,31 +562,15 @@ function GR:UpdateArrowPanel(force)
 	local dx, dy = px - t.wx, py - t.wy
 	local dist = sqrt(dx * dx + dy * dy)
 
-	-- arrival / passing. Once reached, move on when we walk away from it, or as soon as the
-	-- following stop is closer than this one (dense clusters: you pass the next node before
-	-- getting LEAVE_EXTRA away from the current one).
-	local arrive = p.arriveDistance
-	if dist <= arrive then
-		t.reached = true
-	end
-	if t.reached then
-		local passed = dist > arrive + LEAVE_EXTRA
-		if not passed and #route.stops > 1 then
-			local nxt = route.stops[wrap(t.index + t.dir, #route.stops)]
-			local nwx, nwy = HBD:GetWorldCoordinatesFromZone(nxt.x, nxt.y, zone)
-			if nwx then
-				local ndx, ndy = px - nwx, py - nwy
-				-- <= so a following stop at the same spot (shared spawn of two ore types) also passes
-				passed = (ndx * ndx + ndy * ndy) <= dx * dx + dy * dy
-			end
-		end
-		if passed then
-			self:SkipTarget(1) -- moved on without gathering (missing or taken node)
-			return
-		end
-	end
+	if self:EvaluateAdvance(t, route, zone, px, py, dist) then return end
 
-	infoText:SetText(string.format("%d yd  ·  stop %d / %d", floor(dist + 0.5), t.index, #route.stops))
+	local status = ""
+	if t.state == "present" then
+		status = "  ·  |cff33ff33node here|r"
+	elseif t.state == "checking" then
+		status = "  ·  |cffaaaaaachecking...|r"
+	end
+	infoText:SetText(string.format("%d yd  ·  stop %d / %d%s", floor(dist + 0.5), t.index, #route.stops, status))
 
 	local facing = GetPlayerFacing()
 	if not facing or isSecret(facing) then
@@ -376,7 +578,7 @@ function GR:UpdateArrowPanel(force)
 		return
 	end
 	local angle = atan2(-dx, -dy) - facing
-	if dist <= arrive then
+	if dist <= p.arriveDistance then
 		setArrowRotation(angle, 0.2, 1, 0.2) -- green: you're there
 	else
 		setArrowRotation(angle, 1, 0.82, 0)
@@ -401,6 +603,15 @@ function GR:InitArrow()
 	GatherMate, HBD = self.GatherMate, self.GatherMate.HBD
 	createPanel()
 	self:AddRouteListener(onRouteUpdated)
+
+	if self:DetectionAvailable() then
+		local events = CreateFrame("Frame")
+		if pcall(events.RegisterEvent, events, "PLAYER_SOFT_INTERACT_CHANGED") then
+			events:SetScript("OnEvent", onSoftInteractChanged)
+			self.detectionReady = true
+			self:ApplyDetectionCVars()
+		end
+	end
 
 	local driver = CreateFrame("Frame")
 	driver:SetScript("OnUpdate", function(_, elapsed)

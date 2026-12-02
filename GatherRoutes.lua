@@ -29,6 +29,11 @@ local defaults = {
 		arrowScale = 1,
 		arriveDistance = 10, -- yards
 		arrowPos = { point = "TOP", relPoint = "TOP", x = 0, y = -140 },
+		detectNodes = true,  -- soft-interact presence detection (sets SoftTarget* CVars)
+	},
+	global = {
+		learnedObjects = {}, -- [gameObjectID] = true: mining nodes seen while gathering
+		-- savedCVars = { name = original } while detection has changed them
 	},
 }
 
@@ -142,7 +147,8 @@ local HELP = {
 	"/groutes minimap: toggle the route on the minimap",
 	"/groutes mmwidth <1-10>: minimap line width",
 	"/groutes arrow: show/hide the arrow panel",
-	"/groutes skip | reverse | sync: arrow controls (also keybindable under AddOns)",
+	"/groutes skip | back | reverse | sync: arrow controls (also keybindable under AddOns)",
+	"/groutes detect: toggle node detection (soft-target interact)",
 	"/groutes config: open the settings page",
 }
 
@@ -162,6 +168,19 @@ function GatherRoutes:SlashCommand(input)
 		return
 	elseif cmd == "skip" then
 		self:SkipTarget(1)
+		return
+	elseif cmd == "back" then
+		self:SkipTarget(-1)
+		return
+	elseif cmd == "detect" then
+		local p = self.db.profile
+		p.detectNodes = not p.detectNodes
+		self:ApplyDetectionCVars()
+		if not self.detectionReady then
+			self:Print("Node detection is not available on this client.")
+		else
+			self:Print("Node detection " .. (p.detectNodes and "on." or "off (soft-target settings restored)."))
+		end
 		return
 	elseif cmd == "reverse" then
 		self:ReverseDirection()

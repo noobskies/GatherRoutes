@@ -48,7 +48,10 @@ local ORE_SKILL = {
 	[213] = 245, -- Ooze Covered Thorium Vein
 	[215] = 275, -- Rich Thorium Vein
 	[212] = 275, -- Ooze Covered Rich Thorium Vein
-	[4201] = 275, -- Heavy Thorium Vein (Forever-specific; requirement unknown, assumed)
+	-- Heavy Thorium Vein (Forever-only). Mining requirement not in any data we have; Forever's
+	-- "Smelt Heavy Thorium" is orange at 300 (CraftersJournal Data/Mining.lua, from the client DB2),
+	-- and classic ore requirements sit at or just below their smelt level, so 300 is the best guess.
+	[4201] = 300,
 }
 GR.ORE_SKILL = ORE_SKILL
 

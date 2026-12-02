@@ -17,9 +17,14 @@ A **World of Warcraft: Forever** addon that turns your [GatherMate2](https://www
 - **Minimap:** the loop clipped to your minimap's shape, including square and mixed-corner skins. It follows the "rotate minimap" setting.
 - **Arrow panel:**
   - Shows the direction and distance to the next node, with the ore's name and icon.
-  - Advances automatically when you mine a node, or when you walk past one that's missing or taken.
   - Has Skip, Reverse and Sync buttons, and keybinds for them.
   - Your current leg is highlighted on both maps.
+- **Empty-node detection:** when you get close to a spot (about 9 yd), the game's soft-target interact checks whether a mining node is there. If nothing is, the arrow moves on within a second. The panel shows "node here" or "checking...". This uses close-range detection only, since addons can't see world objects at a distance.
+- **Dynamic advancing:** the arrow moves on when you
+  - mine the node, or any node on the route (it continues from the one you mined),
+  - walk past a spot,
+  - ride on after seeing a spot is empty from a distance, or
+  - farm your own way and stand on a later node.
 - **Stable while farming:** gathering updates the route in place, so the loop doesn't reshuffle under you.
 
 ## Requirements
@@ -38,13 +43,15 @@ A **World of Warcraft: Forever** addon that turns your [GatherMate2](https://www
 | `/groutes ores` | Ores in this zone and whether the filter includes them |
 | `/groutes filter skill\|all\|custom` | Choose which ores to route |
 | `/groutes ore <name or id>` | Toggle an ore in the custom list |
-| `/groutes skip` / `reverse` / `sync` | Arrow controls (also bindable under Key Bindings → AddOns) |
+| `/groutes skip` / `back` / `reverse` / `sync` | Arrow controls (also bindable under Key Bindings → AddOns) |
+| `/groutes detect` | Toggle empty-node detection |
 | `/groutes arrow` / `map` / `minimap` | Show or hide each display |
 | `/groutes build` | Force a full rebuild |
 
 ## Notes
 - Mining skill requirements use the classic values; they may differ on Forever.
-- Addons can't see whether a node is currently spawned. When a node is missing, walk past it or press Skip.
+- **Empty-node detection changes three game settings:** `SoftTargetInteract` to 3, `SoftTargetInteractRange` to at least 15, and `SoftTargetInteractArc` to 2. You'll see soft-target interact icons on nearby objects while it's on. Turning detection off in settings, or with `/groutes detect`, restores your previous values. Uninstalling the addon doesn't restore them, so turn detection off first.
+- Mining object IDs are learned as you mine, so detection gets more reliable over time. If it ever moves on from a node that's really there, press Back.
 
 ## Development
 - No build step; Lua 5.1 as used by the WoW client. The Ace3 libraries come from GatherMate2.
@@ -53,6 +60,7 @@ A **World of Warcraft: Forever** addon that turns your [GatherMate2](https://www
   - `test_clip.py` (minimap clipping)
   - `test_arrow.py` (arrow direction and a walking simulation)
   - `check_lua.py` (structure check)
+  - `free_names.py` (undeclared-variable review)
 - `test_tour.py` and `test_arrow.py` take the path to `GatherMate2_Data/forever/MiningData.lua`.
 - `CLAUDE.md` documents the GatherMate2 integration points and the WoW Forever API notes.
 

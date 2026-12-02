@@ -8,7 +8,8 @@ WoW addon for **World of Warcraft: Forever** that computes the best gathering ro
 - No build step. Edit the Lua, then `/reload` in game. Restart the client after adding new files or TOC changes if they aren't picked up.
 - Debugging: `/dump <expr>`, `/run print(...)`, `/dump select(4, GetBuildInfo())` for the interface number.
 - In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`, `/groutes map`, `/groutes width <1-10>`, `/groutes minimap`, `/groutes mmwidth <1-10>`, `/groutes arrow`, `/groutes skip|reverse|sync`, `/groutes config`.
-- No Lua interpreter here: before committing, run `python -I tools/check_lua.py` (block depth and per-line paren balance; ad-hoc whole-file regex checks gave false positives).
+- No Lua interpreter here: before committing, run `python -I tools/check_lua.py` and `python -I tools/free_names.py` (see Offline checks below).
+- The user reports in-game errors with the **ForeverBugs** addon (stack traces with file:line).
 - Offline solver test: `python -I tools/test_tour.py "<path to>/GatherMate2_Data/forever/MiningData.lua"`. It's a **line-for-line Python port of `Tour.lua`** (there's no Lua interpreter on this machine), so keep the two in sync when changing the algorithm. It checks results against brute force and prints per-zone gains and distance-eval counts.
 
 ## Hard rules
@@ -50,7 +51,7 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
   - Full solves run in a coroutine with a 6 ms/frame budget and fire the AceEvent message `GatherRoutes_RouteUpdated (zone, route)`. **Display modules should listen for this message.**
   - Small GM2 changes go through `GR:Reconcile`: moved nodes (≤25 yd) are patched in place, new nodes get cheapest insertion, and vanished nodes are dropped. The loop order stays stable, which matters for the arrow. More than 5 changes triggers a full solve.
   - The cache key is nodeType + filter + allowed ore IDs, so a skill-up that unlocks an ore rebuilds the route.
-  - `ORE_SKILL` holds **classic** Mining requirements per GM2 node ID, unverified on Forever. 4201 Heavy Thorium is assumed to be 275.
+  - `ORE_SKILL` holds **classic** Mining requirements per GM2 node ID, unverified on Forever. 4201 Heavy Thorium is set to 300, a best guess from Forever's "Smelt Heavy Thorium" being orange at 300 (CraftersJournal data).
   - Skill comes from `GetProfessions`/`GetProfessionInfo` with skillLine 186.
   - Helpers: `GR:GetClosestRouteIndex(route, x, y)` and `GR:GetMiningSkill()`.
   - Benchmarks (Python port; zones treated as 1000 yd): about 20% shorter than greedy. The largest Forever zone (1413, 329 nodes) needs ~3.8M distance evals. If WoW builds feel slow, add K-nearest neighbor lists to 2-opt.
@@ -69,13 +70,27 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
   - Redraws only when position, facing, zoom, size, shape or route change.
   - Reads `GR.routes[zone]` directly. Don't call `GR:GetRoute()` per frame: it does skill/filter work and can queue builds.
   - `tools/test_clip.py` ports the clipping to Python and checks all 14 shapes against sampling.
-- `Arrow.lua` (**done, untested in game**). User decisions: **built-in arrow only (no TomTom)**, **auto-advance + Skip key**.
-  - Target `GR.target = {zone, index, dir (±1), coord, x, y, reached, wx, wy, winst}`.
+- `Arrow.lua` (**in game since 2026-12-02**: the user reported the arrow stayed on empty nodes, which led to detection + dynamic advancing). User decisions: **built-in arrow only (no TomTom)**, **auto-advance + Skip key**, **auto-detect empty nodes and move on**.
+  - Target `GR.target = {zone, index, dir (±1), coord, x, y, reached, wx, wy, winst, minDist, minTime, absentSince, state, seen}`.
   - `GR:SyncTarget()` picks the nearest stop. Its `dir` makes the next stop the neighbour **farther** from the player.
-  - Advancing:
-    - **Mined:** Route.lua's NodeAdded handler calls `GR:OnNodeGathered(zone, coord)`. The target, or the nearest stop within 15 yd, counts as mined. The arrow continues from it and also skips following stops within 5 yd, which are the same spawn point recorded for two ore types. Forever data has exact duplicates (zone 1413).
-    - **Passed:** once within `arriveDistance` (default 10), it advances when the player gets 10 yd further away, **or** is at least as close to the following stop (`<=`). The second rule handles dense clusters and duplicate spots.
-  - Controls: `SkipTarget`, `ReverseDirection` (flips `dir` and heads back to the stop you came from) and `SyncTarget`. They're available as buttons, slash commands and `Bindings.xml` keybinds.
+  - **Mined:** Route.lua's NodeAdded handler calls `GR:OnNodeGathered(zone, coord)`.
+    - The stop **nearest** the mined spot counts as mined. The target wins near-ties (`TIE_SLACK` 3 yd).
+    - The arrow continues from that stop, skipping following stops within 5 yd: the same spawn point recorded for two ore types. Forever data has exact duplicates (zone 1413).
+    - Mining a node ahead of or behind the target makes the arrow follow you.
+  - `GR:EvaluateAdvance` runs at 20 Hz. All its constants are at the top of Arrow.lua.
+    1. **Detection** (`detectNodes`, default on): within `DETECT_RANGE` 9 yd of the spot, nothing soft-targeted for `ABSENT_DELAY` 1 s means the node is empty, so skip.
+       - A soft-targeted mining object means "present" (sticky per target via `t.seen`, so it can't flicker at the range edge).
+       - "Present" only cancels the empty-skip and holds rule 3's "toward next" while you're at the spot. Soft-interact says *a* node is near, not which one.
+    2. **Jump ahead:** target never reached, `dist > arrive`, no longer approaching it (min distance not improved for 1.5 s, or 3 yd back out), and within 5 yd of one of the next 3 stops.
+    3. **Passed:** reached, then 10 yd beyond the arrival distance, or at least as close to the following stop (`<=`, so same-spot duplicates pass too).
+    4. **Catch up:** never reached and 15 yd back out from the closest approach: jump to the nearest of the next 10 stops if it's closer than the target.
+    - Each rule exists because the simulation found a failure without it: dense clusters, a route that revisits the same spot, a zig-zag leg brushing past a later stop, and the arrow lagging behind a free-roaming player. See git history and `tools/test_arrow.py`.
+  - **Detection internals:**
+    - `PLAYER_SOFT_INTERACT_CHANGED(oldGUID, newGUID)`. Angleur uses it on Forever.
+    - The object ID is the 6th `-` field of a `GameObject-…` GUID. A secret GUID is treated as unknown, never as empty.
+    - Mining object IDs: a classic seed list `MINING_OBJECTS`, plus `db.global.learnedObjects`. An ID is learned when a node is mined within 6 s of a GameObject being soft-targeted.
+    - Needs CVars `SoftTargetInteract=3`, `SoftTargetInteractRange>=15` and `SoftTargetInteractArc=2`. `GR:ApplyDetectionCVars()` sets them and saves the originals in `db.global.savedCVars`; turning detection off restores them.
+  - Controls: `SkipTarget(±1)` (Skip / Back), `ReverseDirection` (flips `dir` and heads back to the stop you came from) and `SyncTarget`. They're available as buttons, slash commands (`skip`, `back`, `reverse`, `sync`) and `Bindings.xml` keybinds.
   - After a route update, the target is re-found by coord. Failing that, the nearest stop to its old position.
   - The panel is `GatherRoutesArrowFrame` (BackdropTemplate, movable, `arrowPos`/`arrowLocked`/`arrowScale` in the profile). It shows the arrow, the ore icon (`GatherMate.nodeTextures`) and name, "N yd · stop k / n", and Sync/Rev/Skip buttons.
   - Updates run at 20 Hz on its own driver frame, which also detects zone changes. The HBD `PlayerZoneChanged` callback is owned by Route.lua: one handler per object.
@@ -91,7 +106,10 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
 - The addon compartment click opens settings.
 - Offline checks:
   - `python -I tools/check_lua.py`: block depth and per-line paren balance.
-  - `tools/test_arrow.py <MiningData.lua>`: arrow angle, plus a walking simulation over all Forever zones (mine-every-node and all-missing).
+  - `python -I tools/free_names.py`: identifiers each file reads without declaring them. Review it after refactors: a removed local still referenced shows up here. This exact bug (`arrive` in Arrow.lua) reached the user's game once.
+  - `tools/test_arrow.py <MiningData.lua>`: arrow angle, plus a 20 Hz real-time walking simulation of `SyncTarget`/`OnNodeGathered`/`EvaluateAdvance`. It runs on all Forever zones in 5 scenarios: mine, walk, sight, detect, jump. **Keep it line-for-line in sync with Arrow.lua.**
+- **The user runs the working copy live** (the addon folder *is* the repo). Anything saved is in game on their next `/reload`, so don't leave half-edited Lua on disk longer than necessary.
+- **CraftersJournal** (installed, by Bruno) has Forever data generated from the client DB2. Its `Data/Mining.lua` holds smelting skill levels; Forever adds Azerothium (smelt 275) and Heavy Thorium (smelt 300). It reads Auctionator prices via `Auctionator.API.v1.GetAuctionPriceByItemID(caller, itemID)`, a possible basis for value-weighted routes. Its `GetProfessionSkill` uses `GetProfessions`/`GetProfessionInfo` like ours.
 
 Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~, ~~next-node arrow~~, ~~settings page~~ (last three untested in game), then herbs.
 
