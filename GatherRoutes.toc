@@ -12,4 +12,6 @@
 ## IconTexture: Interface\AddOns\GatherMate2\Artwork\Icon.tga
 ## AddonCompartmentFunc: GatherRoutes_OnCompartmentClick
 
+Tour.lua
 GatherRoutes.lua
+Route.lua

@@ -9,9 +9,14 @@ _G.GatherRoutes = GatherRoutes
 
 local GatherMate -- set in OnInitialize
 
+-- yards per second, for loop-time estimates
+local SPEED_FOOT, SPEED_MOUNT = 7, 7 * 1.6
+
 local defaults = {
 	profile = {
 		nodeType = "Mining",
+		oreFilter = "skill", -- "skill" | "all" | "custom"
+		customOres = {},     -- [nodeID] = true
 	},
 }
 
@@ -24,27 +29,147 @@ function GatherRoutes:OnInitialize()
 end
 
 function GatherRoutes:OnEnable()
+	self:RegisterMessage("GatherRoutes_RouteUpdated", "OnRouteUpdated")
+	self:InitRoutes()
 end
 
--- Returns node count for a zone and node type, ignoring GM2's display filter.
+---------------------------------------------------------------------------
+-- Reporting
+---------------------------------------------------------------------------
+local function fmtMinutes(seconds)
+	if seconds < 60 then return string.format("%ds", math.floor(seconds)) end
+	return string.format("%.1fm", seconds / 60)
+end
+
 function GatherRoutes:CountNodes(zone, nodeType)
 	local count = 0
-	for _ in GatherMate:GetNodesForZone(zone, nodeType, true) do
-		count = count + 1
-	end
+	for _ in GatherMate:GetNodesForZone(zone, nodeType, true) do count = count + 1 end
 	return count
 end
 
+function GatherRoutes:ZoneLabel(zone)
+	return string.format("%s (map %d)", GatherMate:MapLocalize(zone) or "?", zone)
+end
+
+function GatherRoutes:PrintInfo(zone)
+	local nodeType = self.db.profile.nodeType
+	local _, desc = self:GetActiveOres()
+	self:Print(string.format("%s: %d %s nodes in GatherMate2. Filter: %s.",
+		self:ZoneLabel(zone), self:CountNodes(zone, nodeType), nodeType, desc))
+	local route = self:GetRoute(zone)
+	if route then
+		local n = #route.stops
+		if n == 0 then
+			self:Print("No nodes match the filter here. Try /groutes ores or /groutes filter all.")
+		else
+			self:Print(string.format("Route: %d stops, %d yards per loop (~%s on foot, ~%s at 60%% mount). Solved in %d ms.",
+				n, math.floor(route.length), fmtMinutes(route.length / SPEED_FOOT), fmtMinutes(route.length / SPEED_MOUNT),
+				math.floor(route.solveMs or 0)))
+		end
+	else
+		self.reportZone = zone
+		self:Print("Building route...")
+	end
+end
+
+function GatherRoutes:OnRouteUpdated(_, zone)
+	if self.reportZone and self.reportZone == zone then
+		self.reportZone = nil
+		self:PrintInfo(zone)
+	end
+end
+
+-- Ores present in the zone, with counts, skill requirement and whether the filter includes them.
+function GatherRoutes:PrintOres(zone)
+	local nodeType = self.db.profile.nodeType
+	local counts, ids = {}, {}
+	for _, nodeID in GatherMate:GetNodesForZone(zone, nodeType, true) do
+		if not counts[nodeID] then ids[#ids + 1] = nodeID end
+		counts[nodeID] = (counts[nodeID] or 0) + 1
+	end
+	if #ids == 0 then
+		self:Print(self:ZoneLabel(zone) .. ": no " .. nodeType .. " nodes in GatherMate2.")
+		return
+	end
+	table.sort(ids, function(a, b) return (self.ORE_SKILL[a] or 0) < (self.ORE_SKILL[b] or 0) end)
+	local allowed, desc = self:GetActiveOres()
+	self:Print(self:ZoneLabel(zone) .. " ores (filter: " .. desc .. "):")
+	for _, id in ipairs(ids) do
+		local on = (not allowed or allowed[id]) and "|cff00ff00on|r " or "|cff808080off|r"
+		local req = self.ORE_SKILL[id]
+		self:Print(string.format("  %s %s [%d]: %d nodes%s", on,
+			GatherMate:GetNameForNode(nodeType, id) or "?", id, counts[id],
+			req and (", skill " .. req) or ""))
+	end
+end
+
+---------------------------------------------------------------------------
+-- Slash commands
+---------------------------------------------------------------------------
+local HELP = {
+	"/groutes: route info for this zone",
+	"/groutes build: force a full rebuild",
+	"/groutes ores: ores here and whether the filter includes them",
+	"/groutes filter skill|all|custom: choose which ores to route",
+	"/groutes ore <name or id>: toggle an ore in the custom filter (switches to custom)",
+}
+
 function GatherRoutes:SlashCommand(input)
-	local zone = GatherMate.HBD:GetPlayerZone()
-	if not zone then
+	local cmd, rest = (input or ""):match("^%s*(%S*)%s*(.-)%s*$")
+	cmd = (cmd and cmd ~= "") and cmd:lower() or "info"
+	local zone = self:GetCurrentZone()
+	if not zone and cmd ~= "help" and cmd ~= "filter" then
 		self:Print("Could not determine your current zone.")
 		return
 	end
-	local nodeType = self.db.profile.nodeType
-	local zoneName = GatherMate:MapLocalize(zone) or tostring(zone)
-	self:Print(string.format("%s (map %d): %d %s nodes in GatherMate2.",
-		zoneName, zone, self:CountNodes(zone, nodeType), nodeType))
+
+	if cmd == "info" then
+		self:PrintInfo(zone)
+	elseif cmd == "build" then
+		self.reportZone = zone
+		self:RequestBuild(zone, true)
+		self:Print("Rebuilding route...")
+	elseif cmd == "ores" then
+		self:PrintOres(zone)
+	elseif cmd == "filter" then
+		local mode = rest and rest:lower()
+		if mode == "skill" or mode == "all" or mode == "custom" then
+			self.db.profile.oreFilter = mode
+			self:Print("Ore filter: " .. mode)
+			if zone then self:PrintInfo(zone) end
+		else
+			self:Print("Usage: /groutes filter skill|all|custom (current: " .. self.db.profile.oreFilter .. ")")
+		end
+	elseif cmd == "ore" then
+		if not rest or rest == "" then
+			self:Print("Usage: /groutes ore <name or id>")
+			return
+		end
+		local nodeType = self.db.profile.nodeType
+		local id = tonumber(rest)
+		if not id then
+			local needle = rest:lower()
+			for nodeID in pairs(self.ORE_SKILL) do
+				local name = GatherMate:GetNameForNode(nodeType, nodeID)
+				if name and name:lower():find(needle, 1, true) then
+					-- prefer the shortest match ("iron" -> Iron Deposit, not Dark Iron Deposit)
+					if not id or #name < #(GatherMate:GetNameForNode(nodeType, id) or "") then id = nodeID end
+				end
+			end
+		end
+		local name = id and GatherMate:GetNameForNode(nodeType, id)
+		if not name then
+			self:Print("Unknown ore: " .. rest)
+			return
+		end
+		local custom = self.db.profile.customOres
+		custom[id] = (not custom[id]) or nil
+		self.db.profile.oreFilter = "custom"
+		self:Print(string.format("%s %s in custom filter.", name, custom[id] and "added to" or "removed from"))
+		self:PrintInfo(zone)
+	else
+		for _, line in ipairs(HELP) do self:Print(line) end
+	end
 end
 
 -- Addon compartment launcher (must be a global, named in the TOC).

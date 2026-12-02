@@ -7,7 +7,8 @@ WoW addon for **World of Warcraft: Forever** that computes the best gathering ro
 - Neighbor addons: `GatherMate2` (core), `GatherMate2_Data` (imported node data), `TomTom` (has a waypoint/arrow API; optional integration), `EllesmereUIMinimap` (replaces the minimap look, so test minimap overlays with it).
 - No build step. Edit the Lua, then `/reload` in game. Restart the client after adding new files or TOC changes if they aren't picked up.
 - Debugging: `/dump <expr>`, `/run print(...)`, `/dump select(4, GetBuildInfo())` for the interface number.
-- Test command: `/groutes` (or `/gatherroutes`) prints the GM2 node count for the current zone.
+- In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`.
+- Offline solver test: `python -I tools/test_tour.py "<path to>/GatherMate2_Data/forever/MiningData.lua"`. It's a **line-for-line Python port of `Tour.lua`** (there's no Lua interpreter on this machine), so keep the two in sync when changing the algorithm. It checks results against brute force and prints per-zone gains and distance-eval counts.
 
 ## Hard rules
 - **Never edit `GatherMate2` or `GatherMate2_Data`.** They are third-party and updates overwrite them. Use only their public functions and messages.
@@ -30,21 +31,34 @@ All in `..\GatherMate2\GatherMate2.lua` unless noted.
   - `HBD:GetPlayerWorldPosition()` gives world coords, as used by GM2's minimap code.
 - Mining node IDs: `..\GatherMate2\Constants.lua` around line 185 (201 Copper Vein, 202 Tin, 203 Iron, 204 Silver, 205 Gold, 206 Mithril, 208 Truesilver, 214 Small Thorium, 215 Rich Thorium, 217 Dark Iron …). `GatherMate.rareNodes` maps rare spawns that share a spawn point with common ones.
 - Profession/skill detection: GM2 uses `GetProfessions()` + `GetProfessionInfo()` (`Display.lua:311-320`).
-- AceEvent messages to rebuild routes on: `GatherMate2NodeAdded (zone, nodeType, coord, name)`, `GatherMate2NodeDeleted (zone, nodeType, coord, name)`, `GatherMate2Cleanup`, `GatherMate2DataImport`, `GatherMate2ConfigChanged`.
+- AceEvent messages: `GatherMate2NodeAdded (zone, nodeType, coord, name)`, `GatherMate2NodeDeleted (zone, nodeType, coord, name)`, `GatherMate2Cleanup`, `GatherMate2ConfigChanged` (display settings only; we ignore it).
+  - **Import message mismatch:** GatherMate2_Data sends `GatherMateData2Import`, but GM2's Display listens for `GatherMate2DataImport`. We register both.
+- **Gathering a known node** (`Collector.lua:244-275` → `AddNodeChecked`) deletes the old point within `cleanupRange` (15 yd for Mining) and re-adds it at the player's position, so a NodeDeleted + NodeAdded pair fires on nearly every gather.
+- Zones: GM2 remaps some zones via `GatherMate.phasing[zone]`. Use `GR:GetCurrentZone()`, which applies it, rather than raw `HBD:GetPlayerZone()`.
 - Display patterns to copy (`..\GatherMate2\Display.lua`):
   - World map: `WorldMapFrame:AddDataProvider(provider)` (line 253); remove it on disable (line 299).
   - Minimap placement with rotation, minimap shape and zoom handling: lines 482-556; player position updates around lines 600-660.
 - Imported data: `..\GatherMate2_Data\forever\MiningData.lua` defines `GatherMateData2MineDB[zone][coord] = nodeID`. GM2's importer merges it into the user's DB, so read GM2's DB, not this table. Forever zones use classic-era uiMapIDs (for example 1411 Durotar).
 
 ## Planned architecture (v1)
-- `GatherRoutes.lua`: addon object, AceDB (`GatherRoutesDB`), slash command, compartment launcher. **Exists.**
-- `Route.lua`: collect the zone's nodes (filter by ore type or skill), convert to yards, build a closed loop with nearest-neighbor then 2-opt, and cache per zone + filter. Invalidate on GM2 messages.
+TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display modules. Files share the addon namespace (`local ADDON_NAME, ns = ...`) and `_G.GatherRoutes` (`GR`).
+- `Tour.lua` (**done**): pure solver, `ns.Tour.Solve(X, Y, checkpoint)` → `order, length`. Nearest-neighbor, then 2-opt + Or-opt (segments of 1-3) until neither improves. `checkpoint()` is called every 256 inner iterations so the caller can yield.
+- `GatherRoutes.lua` (**done**): addon object, AceDB `GatherRoutesDB` (profile: `nodeType`, `oreFilter` = skill|all|custom, `customOres`), slash commands, compartment launcher.
+- `Route.lua` (**done**):
+  - `GR:GetRoute(zone)` returns `{zone, nodeType, key, length, built, solveMs, stops = {{coord,nodeID,x,y},...}}` (closed loop) or nil and queues a build.
+  - Full solves run in a coroutine with a 6 ms/frame budget and fire the AceEvent message `GatherRoutes_RouteUpdated (zone, route)`. **Display modules should listen for this message.**
+  - Small GM2 changes go through `GR:Reconcile`: moved nodes (≤25 yd) are patched in place, new nodes get cheapest insertion, and vanished nodes are dropped. The loop order stays stable, which matters for the arrow. More than 5 changes triggers a full solve.
+  - The cache key is nodeType + filter + allowed ore IDs, so a skill-up that unlocks an ore rebuilds the route.
+  - `ORE_SKILL` holds **classic** Mining requirements per GM2 node ID, unverified on Forever. 4201 Heavy Thorium is assumed to be 275.
+  - Skill comes from `GetProfessions`/`GetProfessionInfo` with skillLine 186.
+  - Helpers: `GR:GetClosestRouteIndex(route, x, y)` and `GR:GetMiningSkill()`.
+  - Benchmarks (Python port; zones treated as 1000 yd): about 20% shorter than greedy. The largest Forever zone (1413, 329 nodes) needs ~3.8M distance evals. If WoW builds feel slow, add K-nearest neighbor lists to 2-opt.
 - `WorldMap.lua`: map data provider that draws route segments (`CreateLine` on the map canvas) and numbered stops.
 - `Minimap.lua`: draws the segments near the player on the minimap, reusing GM2's rotation and shape math.
 - `Arrow.lua`: next node on the route (direction + distance), advancing when the node is gathered (`GatherMate2NodeAdded` near it) or passed. Optionally hand off to TomTom's arrow, or `C_Map.SetUserWaypoint`.
 - `Config.lua`: ore filter, colors, line width, toggles. Use AceConfig (from GM2) or the `Settings` API.
 
-Roadmap: route builder, then world map lines, minimap lines, next-node arrow, options, then herbs.
+Roadmap: ~~route builder~~ (done, not yet tested in game), world map lines, minimap lines, next-node arrow, options, then herbs.
 
 ## WoW Forever dev notes
 Source: https://wowforeverguides.com/addons/developers (also `/pitfalls`, `/patterns`, `/api-cheatsheet`; `/code-templates` and the `/forever-beacon` sample addon are not yet read). It's a fan site and many claims date from the beta, so check them in game.
