@@ -1,7 +1,9 @@
 ## Interface: 16001
 ## Title: GatherRoutes
 ## Notes: Builds efficient gathering routes from GatherMate2 node data
-## Author: tnoob
+## Author: noobskies
+## X-License: MIT
+## X-Website: https://github.com/noobskies/GatherRoutes
 ## Version: 0.1.0
 ## AllowLoadGameType: mainline
 ## Dependencies: GatherMate2
