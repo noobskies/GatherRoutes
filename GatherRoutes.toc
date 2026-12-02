@@ -15,3 +15,5 @@
 Tour.lua
 GatherRoutes.lua
 Route.lua
+WorldMap.lua
+WorldMap.xml

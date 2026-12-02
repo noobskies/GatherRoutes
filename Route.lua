@@ -154,6 +154,7 @@ end
 ---------------------------------------------------------------------------
 local runner = CreateFrame("Frame")
 local job -- { co, zone, key }
+local queue = {} -- zones waiting for a solve, oldest first
 local sliceStart = 0
 
 local function checkpoint()
@@ -162,16 +163,28 @@ local function checkpoint()
 	end
 end
 
+local function finishJob()
+	job = nil
+	runner:SetScript("OnUpdate", nil)
+	-- start the next queued zone that still lacks a current route
+	while #queue > 0 do
+		local zone = table.remove(queue, 1)
+		local route = GR.routes[zone]
+		if not route or route.key ~= GR:CurrentKey() then
+			GR:StartBuild(zone)
+			return
+		end
+	end
+end
+
 local function runJob()
 	sliceStart = debugprofilestop()
 	local ok, err = coroutine.resume(job.co)
 	if not ok then
 		GR:Print("Route build failed: " .. tostring(err))
-		job = nil
-		runner:SetScript("OnUpdate", nil)
+		finishJob()
 	elseif coroutine.status(job.co) == "dead" then
-		job = nil
-		runner:SetScript("OnUpdate", nil)
+		finishJob()
 	end
 end
 
@@ -205,7 +218,17 @@ function GR:RequestBuild(zone, force)
 	zone = zone or self:GetCurrentZone()
 	if not zone then return end
 	if force then self.routes[zone] = nil end
-	if job and job.zone == zone and job.key == self:CurrentKey() then return end
+	if job then
+		if job.zone == zone then
+			if job.key == self:CurrentKey() then return end -- already solving this
+			self:StartBuild(zone) -- same zone, stale filter: restart
+			return
+		end
+		-- another zone is solving: queue this one (once)
+		for _, z in ipairs(queue) do if z == zone then return end end
+		queue[#queue + 1] = zone
+		return
+	end
 	self:StartBuild(zone)
 end
 

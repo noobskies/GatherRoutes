@@ -17,6 +17,9 @@ local defaults = {
 		nodeType = "Mining",
 		oreFilter = "skill", -- "skill" | "all" | "custom"
 		customOres = {},     -- [nodeID] = true
+		showWorldMap = true,
+		mapLineWidth = 3,    -- on-screen pixels
+		mapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
 	},
 }
 
@@ -29,8 +32,17 @@ function GatherRoutes:OnInitialize()
 end
 
 function GatherRoutes:OnEnable()
+	-- AceEvent keeps one handler per message per object, so modules subscribe via AddRouteListener.
 	self:RegisterMessage("GatherRoutes_RouteUpdated", "OnRouteUpdated")
-	self:InitRoutes()
+	self:InitRoutes()   -- must run first: display modules call into Route.lua
+	self:InitWorldMap()
+end
+
+GatherRoutes.routeListeners = {}
+
+-- fn(zone, route) is called whenever a zone's route is (re)built or reconciled.
+function GatherRoutes:AddRouteListener(fn)
+	table.insert(self.routeListeners, fn)
 end
 
 ---------------------------------------------------------------------------
@@ -72,7 +84,8 @@ function GatherRoutes:PrintInfo(zone)
 	end
 end
 
-function GatherRoutes:OnRouteUpdated(_, zone)
+function GatherRoutes:OnRouteUpdated(_, zone, route)
+	for _, fn in ipairs(self.routeListeners) do fn(zone, route) end
 	if self.reportZone and self.reportZone == zone then
 		self.reportZone = nil
 		self:PrintInfo(zone)
@@ -112,12 +125,31 @@ local HELP = {
 	"/groutes ores: ores here and whether the filter includes them",
 	"/groutes filter skill|all|custom: choose which ores to route",
 	"/groutes ore <name or id>: toggle an ore in the custom filter (switches to custom)",
+	"/groutes map: toggle the route on the world map",
+	"/groutes width <1-10>: world map line width",
 }
 
 function GatherRoutes:SlashCommand(input)
 	local cmd, rest = (input or ""):match("^%s*(%S*)%s*(.-)%s*$")
 	cmd = (cmd and cmd ~= "") and cmd:lower() or "info"
 	local zone = self:GetCurrentZone()
+	if cmd == "map" then
+		local p = self.db.profile
+		p.showWorldMap = not p.showWorldMap
+		self:Print("World map route " .. (p.showWorldMap and "shown." or "hidden."))
+		self:RefreshWorldMap()
+		return
+	elseif cmd == "width" then
+		local w = tonumber(rest)
+		if w and w >= 1 and w <= 10 then
+			self.db.profile.mapLineWidth = w
+			self:Print("World map line width: " .. w)
+			self:RefreshWorldMap()
+		else
+			self:Print("Usage: /groutes width <1-10> (current: " .. self.db.profile.mapLineWidth .. ")")
+		end
+		return
+	end
 	if not zone and cmd ~= "help" and cmd ~= "filter" then
 		self:Print("Could not determine your current zone.")
 		return

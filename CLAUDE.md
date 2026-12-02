@@ -7,7 +7,8 @@ WoW addon for **World of Warcraft: Forever** that computes the best gathering ro
 - Neighbor addons: `GatherMate2` (core), `GatherMate2_Data` (imported node data), `TomTom` (has a waypoint/arrow API; optional integration), `EllesmereUIMinimap` (replaces the minimap look, so test minimap overlays with it).
 - No build step. Edit the Lua, then `/reload` in game. Restart the client after adding new files or TOC changes if they aren't picked up.
 - Debugging: `/dump <expr>`, `/run print(...)`, `/dump select(4, GetBuildInfo())` for the interface number.
-- In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`.
+- In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`, `/groutes map`, `/groutes width <1-10>`.
+- No Lua interpreter here: before committing, at least check block, paren and brace balance (count `function`/`if`/`do`/`repeat` against `end`/`until` after stripping strings and comments).
 - Offline solver test: `python -I tools/test_tour.py "<path to>/GatherMate2_Data/forever/MiningData.lua"`. It's a **line-for-line Python port of `Tour.lua`** (there's no Lua interpreter on this machine), so keep the two in sync when changing the algorithm. It checks results against brute force and prints per-zone gains and distance-eval counts.
 
 ## Hard rules
@@ -53,12 +54,19 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
   - Skill comes from `GetProfessions`/`GetProfessionInfo` with skillLine 186.
   - Helpers: `GR:GetClosestRouteIndex(route, x, y)` and `GR:GetMiningSkill()`.
   - Benchmarks (Python port; zones treated as 1000 yd): about 20% shorter than greedy. The largest Forever zone (1413, 329 nodes) needs ~3.8M distance evals. If WoW builds feel slow, add K-nearest neighbor lists to 2-opt.
-- `WorldMap.lua`: map data provider that draws route segments (`CreateLine` on the map canvas) and numbered stops.
+- `WorldMap.lua` + `WorldMap.xml` (**done, untested in game**):
+  - A `MapCanvasDataProviderMixin` provider acquires one overlay pin (template `GatherRoutesWorldMapOverlayTemplate`, mouse disabled) sized to the whole canvas. Segments are `CreateLine` regions anchored from its TOPLEFT at `x*W, -y*H`.
+  - Overrides `ApplyCurrentScale`/`ApplyCurrentPosition` so global pin scale can't misalign the overlay.
+  - Thickness is `mapLineWidth / map:GetCanvasScale()`, updated on canvas scale changes.
+  - Frame level is `PIN_FRAME_LEVEL_DIG_SITES` if the level manager defines it (below GM2's `AREA_POI` node pins), otherwise `AREA_POI`.
+  - Draws the route for the **viewed** map (phasing applied), not just the player's zone.
+- **Module messaging:** AceEvent keeps one handler per message per object, so modules must not `RegisterMessage("GatherRoutes_RouteUpdated")` themselves. Use `GR:AddRouteListener(fn(zone, route))`. Init order in `OnEnable`: `InitRoutes()` first, then display modules.
+- Build queue: a request for a different zone while one is solving gets queued (not cancelled). Same zone with a stale filter restarts.
 - `Minimap.lua`: draws the segments near the player on the minimap, reusing GM2's rotation and shape math.
 - `Arrow.lua`: next node on the route (direction + distance), advancing when the node is gathered (`GatherMate2NodeAdded` near it) or passed. Optionally hand off to TomTom's arrow, or `C_Map.SetUserWaypoint`.
 - `Config.lua`: ore filter, colors, line width, toggles. Use AceConfig (from GM2) or the `Settings` API.
 
-Roadmap: ~~route builder~~ (done, not yet tested in game), world map lines, minimap lines, next-node arrow, options, then herbs.
+Roadmap: ~~route builder~~, ~~world map lines~~ (both done, not yet tested in game), minimap lines, next-node arrow, options, then herbs.
 
 ## WoW Forever dev notes
 Source: https://wowforeverguides.com/addons/developers (also `/pitfalls`, `/patterns`, `/api-cheatsheet`; `/code-templates` and the `/forever-beacon` sample addon are not yet read). It's a fan site and many claims date from the beta, so check them in game.
