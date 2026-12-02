@@ -235,11 +235,23 @@ local function update()
 		nx[i], ny[i] = dx * inv, dy * inv
 	end
 
+	local legA, legB = GR:GetCurrentLeg(r.zone)
+	local baseThickness, baseColor = thickness, color
+	local hiThickness = baseThickness * 1.8
+	local hiColor = p.highlightColor
+
 	used = 0
 	for i = 1, n do
 		local j = (i == n) and 1 or i + 1
+		local isLeg = legA and ((i == legA and j == legB) or (i == legB and j == legA))
+		if isLeg then
+			thickness, color = hiThickness, hiColor
+		else
+			thickness, color = baseThickness, baseColor
+		end
 		drawSegment(shape, nx[i], ny[i], nx[j], ny[j])
 	end
+	thickness, color = baseThickness, baseColor
 	hideFrom(used + 1)
 end
 
@@ -248,6 +260,11 @@ end
 ---------------------------------------------------------------------------
 function GR:RefreshMinimap()
 	dirty = true
+	last.px = nil
+end
+
+-- Target changed: redraw on the next frame (no need to recompute world coords).
+function GR:RefreshMinimapHighlight()
 	last.px = nil
 end
 

@@ -336,8 +336,12 @@ function GR:ScheduleRefresh()
 	end)
 end
 
-function GR:OnNodeChanged(_, zone, nodeType)
+function GR:OnNodeChanged(message, zone, nodeType, coord)
 	if nodeType ~= self.db.profile.nodeType then return end
+	-- the player gathered a node: let the arrow advance (before the debounced reconcile)
+	if message == "GatherMate2NodeAdded" and coord and self.OnNodeGathered then
+		self:OnNodeGathered(zone, coord)
+	end
 	if zone == self:GetCurrentZone() then
 		self:ScheduleRefresh()
 	else

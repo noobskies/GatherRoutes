@@ -18,3 +18,5 @@ Route.lua
 WorldMap.lua
 WorldMap.xml
 Minimap.lua
+Arrow.lua
+Config.lua

@@ -7,8 +7,8 @@ WoW addon for **World of Warcraft: Forever** that computes the best gathering ro
 - Neighbor addons: `GatherMate2` (core), `GatherMate2_Data` (imported node data), `TomTom` (has a waypoint/arrow API; optional integration), `EllesmereUIMinimap` (replaces the minimap look, so test minimap overlays with it).
 - No build step. Edit the Lua, then `/reload` in game. Restart the client after adding new files or TOC changes if they aren't picked up.
 - Debugging: `/dump <expr>`, `/run print(...)`, `/dump select(4, GetBuildInfo())` for the interface number.
-- In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`, `/groutes map`, `/groutes width <1-10>`, `/groutes minimap`, `/groutes mmwidth <1-10>`.
-- No Lua interpreter here: before committing, at least check block, paren and brace balance (count `function`/`if`/`do`/`repeat` against `end`/`until` after stripping strings and comments). Check parens **per line**; a whole-file regex check has given false positives.
+- In-game commands: `/groutes` (route info), `/groutes build`, `/groutes ores`, `/groutes filter skill|all|custom`, `/groutes ore <name|id>`, `/groutes map`, `/groutes width <1-10>`, `/groutes minimap`, `/groutes mmwidth <1-10>`, `/groutes arrow`, `/groutes skip|reverse|sync`, `/groutes config`.
+- No Lua interpreter here: before committing, run `python -I tools/check_lua.py` (block depth and per-line paren balance; ad-hoc whole-file regex checks gave false positives).
 - Offline solver test: `python -I tools/test_tour.py "<path to>/GatherMate2_Data/forever/MiningData.lua"`. It's a **line-for-line Python port of `Tour.lua`** (there's no Lua interpreter on this machine), so keep the two in sync when changing the algorithm. It checks results against brute force and prints per-zone gains and distance-eval counts.
 
 ## Hard rules
@@ -69,29 +69,31 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
   - Redraws only when position, facing, zoom, size, shape or route change.
   - Reads `GR.routes[zone]` directly. Don't call `GR:GetRoute()` per frame: it does skill/filter work and can queue builds.
   - `tools/test_clip.py` ports the clipping to Python and checks all 14 shapes against sampling.
-- `Arrow.lua` (**designed 2026-12-02, not built**). User decisions: **built-in arrow only (no TomTom)**, **auto-advance + Skip key**.
-  - Target state: `{zone, index, dir}`. The route is a loop and `dir` is ±1.
-  - On entering a zone or on a new route, target = `GR:GetClosestRouteIndex`. `dir` points toward whichever neighbour of that stop is closer to the player.
-  - Advance when either:
-    - `GatherMate2NodeAdded` fires within ~15 yd of the target (you mined it), or
-    - the player comes within ~10 yd, then leaves (passed it; a missing node can't be detected).
-  - Controls: Skip (keybind via `Bindings.xml`, plus a button), Reverse direction, Re-sync to nearest.
-  - After a Reconcile, re-find the target by coord. If it's gone, use the nearest stop.
-  - The panel is a movable frame (position saved in the profile). It shows the arrow, distance in yards, the ore icon and name (`GatherMate.nodeTextures["Mining"][id]` plus `GetNameForNode`), "stop k / n", and the Skip and Reverse buttons.
-  - Arrow angle = `atan2(offset) − GetPlayerFacing()`, the same world offset maths as Minimap.lua, applied with `texture:SetRotation`. Try the atlas `"Navigation-Tracked-Arrow"` first. If that atlas is missing on Forever, draw the arrow from 3 `CreateLine`s so no art asset is needed.
-  - Update throttled to ~20 Hz. Hide when there's no route, no position, or the facing is unavailable (nil).
-  - Highlight the current target: a brighter, thicker line segment for the next leg on the minimap and world map.
-- `Config.lua` (**designed, not built**). User decision: **Game Settings page nested under GatherMate2**.
-  - Use GM2's embedded AceConfig-3.0 / AceConfigDialog-3.0: `acr:RegisterOptionsTable("GatherRoutes", opts)`, then `acd:AddToBlizOptions("GatherRoutes", "Routes", "GatherMate 2")`. The parent name must be exactly `"GatherMate 2"`, as registered in `GatherMate2\Config.lua:1239-1240`.
-  - Keep the returned category ID for `/groutes config` → `Settings.OpenToCategory(id)`. Fall back to `acd:Open("GatherRoutes")`.
-  - GM2's own `Config:RegisterModule` (`Config.lua:1341`) discards the ID, so call `AddToBlizOptions` directly.
-  - Sections:
-    - Route: ore filter mode plus per-ore checkboxes with skill requirements, and a rebuild button.
-    - World map and minimap: show toggle, color picker, width slider.
-    - Arrow: show, lock position, scale, advance distance.
-  - Changes call `GR:RefreshWorldMap()` / `GR:RefreshMinimap()`. Filter changes need nothing extra (the cache key handles them).
+- `Arrow.lua` (**done, untested in game**). User decisions: **built-in arrow only (no TomTom)**, **auto-advance + Skip key**.
+  - Target `GR.target = {zone, index, dir (±1), coord, x, y, reached, wx, wy, winst}`.
+  - `GR:SyncTarget()` picks the nearest stop. Its `dir` makes the next stop the neighbour **farther** from the player.
+  - Advancing:
+    - **Mined:** Route.lua's NodeAdded handler calls `GR:OnNodeGathered(zone, coord)`. The target, or the nearest stop within 15 yd, counts as mined. The arrow continues from it and also skips following stops within 5 yd, which are the same spawn point recorded for two ore types. Forever data has exact duplicates (zone 1413).
+    - **Passed:** once within `arriveDistance` (default 10), it advances when the player gets 10 yd further away, **or** is at least as close to the following stop (`<=`). The second rule handles dense clusters and duplicate spots.
+  - Controls: `SkipTarget`, `ReverseDirection` (flips `dir` and heads back to the stop you came from) and `SyncTarget`. They're available as buttons, slash commands and `Bindings.xml` keybinds.
+  - After a route update, the target is re-found by coord. Failing that, the nearest stop to its old position.
+  - The panel is `GatherRoutesArrowFrame` (BackdropTemplate, movable, `arrowPos`/`arrowLocked`/`arrowScale` in the profile). It shows the arrow, the ore icon (`GatherMate.nodeTextures`) and name, "N yd · stop k / n", and Sync/Rev/Skip buttons.
+  - Updates run at 20 Hz on its own driver frame, which also detects zone changes. The HBD `PlayerZoneChanged` callback is owned by Route.lua: one handler per object.
+  - Arrow rotation = `atan2(-dx, -dy) − GetPlayerFacing()` with `dx,dy = player − node` (world). `tools/test_arrow.py` checks that this matches GM2's rotating-minimap placement.
+  - The arrow uses atlas `Navigation-Tracked-Arrow` if `C_Texture.GetAtlasInfo` has it, otherwise 3 `CreateLine`s. It turns green within the arrival distance. Facing nil or secret hides the arrow but keeps the distance.
+  - `GR:GetCurrentLeg(zone)` → (prev, target) indices. Minimap.lua and WorldMap.lua draw that segment in `highlightColor` at 1.8× width. Target changes call `GR:RefreshMinimapHighlight()` / `GR:RedrawWorldMapOverlay()`.
+- `Config.lua` (**done, untested in game**). User decision: **Game Settings page nested under GatherMate2**.
+  - Registers `"GatherRoutes"` with GM2's AceConfigRegistry/Dialog, then `pcall(acd.AddToBlizOptions, acd, "GatherRoutes", "Routes", "GatherMate 2")`. The parent name must match `GatherMate2\Config.lua:1239-1240`. If that fails, it registers a top-level page.
+  - The 2nd return value (subcategory ID) is stored for `GR:OpenConfig()` → `Settings.OpenToCategory`, with `acd:Open` as the fallback. GM2's `Config:RegisterModule` discards the ID, so it isn't used.
+  - Sections: route summary, Route (filter select, per-ore multiselect with skill levels, rebuild), Arrow (show, lock, scale, arrival distance, reset position, current-leg color), World map and Minimap (show, color, width).
+  - `GR:NotifyConfig()` refreshes the open page. It runs after slash commands and route updates.
+  - Defines the `BINDING_HEADER_GATHERROUTES` / `BINDING_NAME_GATHERROUTES_*` globals used by `Bindings.xml`.
+- The addon compartment click opens settings.
+- Offline checks:
+  - `python -I tools/check_lua.py`: block depth and per-line paren balance.
+  - `tools/test_arrow.py <MiningData.lua>`: arrow angle, plus a walking simulation over all Forever zones (mine-every-node and all-missing).
 
-Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~ (untested), next-node arrow + settings page (designed, see above), then herbs.
+Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~, ~~next-node arrow~~, ~~settings page~~ (last three untested in game), then herbs.
 
 ## WoW Forever dev notes
 Source: https://wowforeverguides.com/addons/developers (also `/pitfalls`, `/patterns`, `/api-cheatsheet`; `/code-templates` and the `/forever-beacon` sample addon are not yet read). It's a fan site and many claims date from the beta, so check them in game.

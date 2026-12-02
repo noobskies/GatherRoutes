@@ -82,7 +82,10 @@ end
 
 function Overlay:UpdateThickness()
 	local t = self:LineThickness()
-	for i = 1, (self.drawn or 0) do self.lines[i]:SetThickness(t) end
+	for i = 1, (self.drawn or 0) do
+		local line = self.lines[i]
+		line:SetThickness(line == self.legLine and t * 1.8 or t)
+	end
 end
 
 -- Pin-level canvas hooks (some client versions notify pins, others only providers; handle both).
@@ -101,15 +104,21 @@ function Overlay:Draw()
 	local W, H = canvas:GetWidth(), canvas:GetHeight()
 	if route and W > 0 and H > 0 and #route.stops >= 2 then
 		local p = GR.db.profile
-		local c = p.mapLineColor
+		local base, hi = p.mapLineColor, p.highlightColor
 		local thickness = self:LineThickness()
 		local stops, n = route.stops, #route.stops
+		local legA, legB = GR:GetCurrentLeg(route.zone)
+		self.legLine = nil
 		for i = 1, n do
-			local a, b = stops[i], stops[i == n and 1 or i + 1]
+			local j = (i == n) and 1 or i + 1
+			local a, b = stops[i], stops[j]
+			local isLeg = legA and ((i == legA and j == legB) or (i == legB and j == legA))
+			local c = isLeg and hi or base
 			used = used + 1
 			local line = self:GetLine(used)
+			if isLeg then self.legLine = line end
 			line:SetColorTexture(c.r, c.g, c.b, c.a)
-			line:SetThickness(thickness)
+			line:SetThickness(isLeg and thickness * 1.8 or thickness)
 			line:SetStartPoint("TOPLEFT", self, a.x * W, -a.y * H)
 			line:SetEndPoint("TOPLEFT", self, b.x * W, -b.y * H)
 			line:Show()
@@ -168,6 +177,11 @@ function GR:RefreshWorldMap()
 	if WorldMapFrame and WorldMapFrame:IsShown() and Provider:GetMap() then
 		Provider:RefreshAllData()
 	end
+end
+
+-- Target changed: recolor lines in place (cheap; no pin re-acquire).
+function GR:RedrawWorldMapOverlay()
+	if Provider.overlay and Provider.overlay.route then Provider.overlay:Draw() end
 end
 
 local function onRouteUpdated(zone)

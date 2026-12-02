@@ -1,0 +1,11 @@
+<Bindings>
+	<Binding name="GATHERROUTES_SKIP" header="GATHERROUTES" category="ADDONS">
+		GatherRoutes:SkipTarget(1)
+	</Binding>
+	<Binding name="GATHERROUTES_REVERSE" category="ADDONS">
+		GatherRoutes:ReverseDirection()
+	</Binding>
+	<Binding name="GATHERROUTES_SYNC" category="ADDONS">
+		GatherRoutes:SyncTarget()
+	</Binding>
+</Bindings>

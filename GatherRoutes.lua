@@ -23,6 +23,12 @@ local defaults = {
 		showMinimap = true,
 		minimapLineWidth = 2,
 		minimapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
+		highlightColor = { r = 1, g = 1, b = 0.35, a = 1 }, -- current leg, both maps
+		showArrow = true,
+		arrowLocked = false,
+		arrowScale = 1,
+		arriveDistance = 10, -- yards
+		arrowPos = { point = "TOP", relPoint = "TOP", x = 0, y = -140 },
 	},
 }
 
@@ -40,6 +46,8 @@ function GatherRoutes:OnEnable()
 	self:InitRoutes()   -- must run first: display modules call into Route.lua
 	self:InitWorldMap()
 	self:InitMinimap()
+	self:InitArrow()
+	self:InitConfig()
 end
 
 GatherRoutes.routeListeners = {}
@@ -133,13 +141,35 @@ local HELP = {
 	"/groutes width <1-10>: world map line width",
 	"/groutes minimap: toggle the route on the minimap",
 	"/groutes mmwidth <1-10>: minimap line width",
+	"/groutes arrow: show/hide the arrow panel",
+	"/groutes skip | reverse | sync: arrow controls (also keybindable under AddOns)",
+	"/groutes config: open the settings page",
 }
 
 function GatherRoutes:SlashCommand(input)
 	local cmd, rest = (input or ""):match("^%s*(%S*)%s*(.-)%s*$")
 	cmd = (cmd and cmd ~= "") and cmd:lower() or "info"
 	local zone = self:GetCurrentZone()
-	if cmd == "map" then
+	self:ScheduleConfigNotify()
+	if cmd == "config" or cmd == "options" then
+		self:OpenConfig()
+		return
+	elseif cmd == "arrow" then
+		local p = self.db.profile
+		p.showArrow = not p.showArrow
+		self:Print("Arrow " .. (p.showArrow and "shown." or "hidden."))
+		self:ApplyArrowSettings()
+		return
+	elseif cmd == "skip" then
+		self:SkipTarget(1)
+		return
+	elseif cmd == "reverse" then
+		self:ReverseDirection()
+		return
+	elseif cmd == "sync" then
+		self:SyncTarget()
+		return
+	elseif cmd == "map" then
 		local p = self.db.profile
 		p.showWorldMap = not p.showWorldMap
 		self:Print("World map route " .. (p.showWorldMap and "shown." or "hidden."))
@@ -226,7 +256,12 @@ function GatherRoutes:SlashCommand(input)
 	end
 end
 
+-- Slash commands change settings the open settings page shows; refresh it after this frame.
+function GatherRoutes:ScheduleConfigNotify()
+	C_Timer.After(0, function() self:NotifyConfig() end)
+end
+
 -- Addon compartment launcher (must be a global, named in the TOC).
 function GatherRoutes_OnCompartmentClick()
-	GatherRoutes:SlashCommand("")
+	GatherRoutes:OpenConfig()
 end

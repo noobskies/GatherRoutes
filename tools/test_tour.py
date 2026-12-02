@@ -183,4 +183,5 @@ def main():
     print(f"max distance evaluations in one zone: {tot_ops_max:,}")
 
 
-main()
+if __name__ == "__main__":
+    main()
