@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: GatherRoutes
+## Notes: Builds efficient gathering routes from GatherMate2 node data
+## Author: tnoob
+## Version: 0.1.0
+## AllowLoadGameType: mainline
+## Dependencies: GatherMate2
+## OptionalDeps: TomTom
+## SavedVariables: GatherRoutesDB
+## Group: GatherMate2
+## Category: Map
+## IconTexture: Interface\AddOns\GatherMate2\Artwork\Icon.tga
+## AddonCompartmentFunc: GatherRoutes_OnCompartmentClick
+
+GatherRoutes.lua
