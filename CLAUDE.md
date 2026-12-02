@@ -69,10 +69,29 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
   - Redraws only when position, facing, zoom, size, shape or route change.
   - Reads `GR.routes[zone]` directly. Don't call `GR:GetRoute()` per frame: it does skill/filter work and can queue builds.
   - `tools/test_clip.py` ports the clipping to Python and checks all 14 shapes against sampling.
-- `Arrow.lua`: next node on the route (direction + distance), advancing when the node is gathered (`GatherMate2NodeAdded` near it) or passed. Optionally hand off to TomTom's arrow, or `C_Map.SetUserWaypoint`.
-- `Config.lua`: ore filter, colors, line width, toggles. Use AceConfig (from GM2) or the `Settings` API.
+- `Arrow.lua` (**designed 2026-12-02, not built**). User decisions: **built-in arrow only (no TomTom)**, **auto-advance + Skip key**.
+  - Target state: `{zone, index, dir}`. The route is a loop and `dir` is ±1.
+  - On entering a zone or on a new route, target = `GR:GetClosestRouteIndex`. `dir` points toward whichever neighbour of that stop is closer to the player.
+  - Advance when either:
+    - `GatherMate2NodeAdded` fires within ~15 yd of the target (you mined it), or
+    - the player comes within ~10 yd, then leaves (passed it; a missing node can't be detected).
+  - Controls: Skip (keybind via `Bindings.xml`, plus a button), Reverse direction, Re-sync to nearest.
+  - After a Reconcile, re-find the target by coord. If it's gone, use the nearest stop.
+  - The panel is a movable frame (position saved in the profile). It shows the arrow, distance in yards, the ore icon and name (`GatherMate.nodeTextures["Mining"][id]` plus `GetNameForNode`), "stop k / n", and the Skip and Reverse buttons.
+  - Arrow angle = `atan2(offset) − GetPlayerFacing()`, the same world offset maths as Minimap.lua, applied with `texture:SetRotation`. Try the atlas `"Navigation-Tracked-Arrow"` first. If that atlas is missing on Forever, draw the arrow from 3 `CreateLine`s so no art asset is needed.
+  - Update throttled to ~20 Hz. Hide when there's no route, no position, or the facing is unavailable (nil).
+  - Highlight the current target: a brighter, thicker line segment for the next leg on the minimap and world map.
+- `Config.lua` (**designed, not built**). User decision: **Game Settings page nested under GatherMate2**.
+  - Use GM2's embedded AceConfig-3.0 / AceConfigDialog-3.0: `acr:RegisterOptionsTable("GatherRoutes", opts)`, then `acd:AddToBlizOptions("GatherRoutes", "Routes", "GatherMate 2")`. The parent name must be exactly `"GatherMate 2"`, as registered in `GatherMate2\Config.lua:1239-1240`.
+  - Keep the returned category ID for `/groutes config` → `Settings.OpenToCategory(id)`. Fall back to `acd:Open("GatherRoutes")`.
+  - GM2's own `Config:RegisterModule` (`Config.lua:1341`) discards the ID, so call `AddToBlizOptions` directly.
+  - Sections:
+    - Route: ore filter mode plus per-ore checkboxes with skill requirements, and a rebuild button.
+    - World map and minimap: show toggle, color picker, width slider.
+    - Arrow: show, lock position, scale, advance distance.
+  - Changes call `GR:RefreshWorldMap()` / `GR:RefreshMinimap()`. Filter changes need nothing extra (the cache key handles them).
 
-Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~ (untested), next-node arrow, options GUI, then herbs.
+Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~ (untested), next-node arrow + settings page (designed, see above), then herbs.
 
 ## WoW Forever dev notes
 Source: https://wowforeverguides.com/addons/developers (also `/pitfalls`, `/patterns`, `/api-cheatsheet`; `/code-templates` and the `/forever-beacon` sample addon are not yet read). It's a fan site and many claims date from the beta, so check them in game.
