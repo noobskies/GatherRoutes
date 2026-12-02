@@ -20,6 +20,9 @@ local defaults = {
 		showWorldMap = true,
 		mapLineWidth = 3,    -- on-screen pixels
 		mapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
+		showMinimap = true,
+		minimapLineWidth = 2,
+		minimapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
 	},
 }
 
@@ -36,6 +39,7 @@ function GatherRoutes:OnEnable()
 	self:RegisterMessage("GatherRoutes_RouteUpdated", "OnRouteUpdated")
 	self:InitRoutes()   -- must run first: display modules call into Route.lua
 	self:InitWorldMap()
+	self:InitMinimap()
 end
 
 GatherRoutes.routeListeners = {}
@@ -127,6 +131,8 @@ local HELP = {
 	"/groutes ore <name or id>: toggle an ore in the custom filter (switches to custom)",
 	"/groutes map: toggle the route on the world map",
 	"/groutes width <1-10>: world map line width",
+	"/groutes minimap: toggle the route on the minimap",
+	"/groutes mmwidth <1-10>: minimap line width",
 }
 
 function GatherRoutes:SlashCommand(input)
@@ -147,6 +153,22 @@ function GatherRoutes:SlashCommand(input)
 			self:RefreshWorldMap()
 		else
 			self:Print("Usage: /groutes width <1-10> (current: " .. self.db.profile.mapLineWidth .. ")")
+		end
+		return
+	elseif cmd == "minimap" then
+		local p = self.db.profile
+		p.showMinimap = not p.showMinimap
+		self:Print("Minimap route " .. (p.showMinimap and "shown." or "hidden."))
+		self:RefreshMinimap()
+		return
+	elseif cmd == "mmwidth" then
+		local w = tonumber(rest)
+		if w and w >= 1 and w <= 10 then
+			self.db.profile.minimapLineWidth = w
+			self:Print("Minimap line width: " .. w)
+			self:RefreshMinimap()
+		else
+			self:Print("Usage: /groutes mmwidth <1-10> (current: " .. self.db.profile.minimapLineWidth .. ")")
 		end
 		return
 	end
