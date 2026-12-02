@@ -37,10 +37,16 @@ local SHAPES = {
 	["TRICORNER-BOTTOMRIGHT"] = { false, true,  true,  true },
 }
 
+local NODE_GAP_PX = 7  -- lines stop this many screen pixels short of a stop
+local OUTLINE_PX = 1.5 -- dark casing either side of each line
+
 local overlay
 local lines, used = {}, 0
+local casings, usedC = {}, 0          -- dark outlines under the lines
+local marks = {}                      -- side-node markers
 local route, dirty = nil, true
 local wx, wy, wInstance = {}, {}, nil -- route stops in world coordinates
+local pwx, pwy = {}, {}               -- side nodes in world coordinates
 local nx, ny = {}, {}                 -- per-frame normalized minimap coordinates
 local rotate = false
 local last = {}
@@ -95,12 +101,25 @@ end
 ---------------------------------------------------------------------------
 -- Drawing
 ---------------------------------------------------------------------------
-local hw, hh, thickness, color
+local hw, hh, thickness, color, outline
 
 local function emit(x0, y0, x1, y1, t0, t1)
 	local dx, dy = x1 - x0, y1 - y0
 	local ax, ay = x0 + dx * t0, y0 + dy * t0
 	local bx, by = x0 + dx * t1, y0 + dy * t1
+	if outline > 0 then
+		usedC = usedC + 1
+		local c = casings[usedC]
+		if not c then
+			c = overlay:CreateLine(nil, "BORDER")
+			casings[usedC] = c
+		end
+		c:SetColorTexture(0, 0, 0, 0.6 * color.a)
+		c:SetThickness(thickness + 2 * outline)
+		c:SetStartPoint("CENTER", overlay, ax * hw, -ay * hh)
+		c:SetEndPoint("CENTER", overlay, bx * hw, -by * hh)
+		c:Show()
+	end
 	used = used + 1
 	local line = lines[used]
 	if not line then
@@ -153,17 +172,36 @@ local function drawSegment(shape, x0, y0, x1, y1)
 	end
 end
 
-local function hideFrom(i)
+-- Trim a segment by `gap` (normalized units) at both ends so node icons stay uncovered.
+-- Returns nil when the segment is shorter than both gaps.
+local function trimmed(x0, y0, x1, y1, gap)
+	if gap <= 0 then return x0, y0, x1, y1 end
+	local dx, dy = x1 - x0, y1 - y0
+	local len = sqrt(dx * dx + dy * dy)
+	if len <= 2 * gap then return nil end
+	local ux, uy = dx / len * gap, dy / len * gap
+	return x0 + ux, y0 + uy, x1 - ux, y1 - uy
+end
+
+local function insideShape(shape, x, y)
+	if x < -1 or x > 1 or y < -1 or y > 1 then return false end
+	if isRoundAt(shape, x, y) then return x * x + y * y <= 1 end
+	return true
+end
+
+local function hideFrom(i, ic, im)
 	for k = i, #lines do lines[k]:Hide() end
+	for k = ic or i, #casings do casings[k]:Hide() end
+	for k = im or 1, #marks do marks[k]:Hide() end
 end
 
 local function clearAll()
-	hideFrom(1)
-	used = 0
+	hideFrom(1, 1, 1)
+	used, usedC = 0, 0
 	last.px = nil
 end
 
--- Convert the route to world coordinates (on route change only).
+-- Convert the route (ring and side nodes) to world coordinates, on route change only.
 local function prepareRoute(r)
 	route, dirty = r, false
 	wInstance = nil
@@ -176,6 +214,9 @@ local function prepareRoute(r)
 		end
 		wx[i], wy[i] = x, y
 		wInstance = wInstance or inst
+	end
+	for i, pk in ipairs(r.pickups or {}) do
+		pwx[i], pwy[i] = HBD:GetWorldCoordinatesFromZone(pk.stop.x, pk.stop.y, r.zone)
 	end
 	last.px = nil -- force redraw
 end
@@ -221,8 +262,11 @@ local function update()
 	if not radius or radius <= 0 or w == 0 then return end
 
 	hw, hh = w / 2, h / 2
-	thickness = p.minimapLineWidth / (scale > 0 and scale or 1)
+	local sc = scale > 0 and scale or 1
+	thickness = p.minimapLineWidth / sc
+	outline = p.lineOutline and OUTLINE_PX / sc or 0
 	color = p.minimapLineColor
+	local gap = p.nodeGap and (NODE_GAP_PX / sc) / hw or 0 -- normalized units
 	local shape = SHAPES[shapeName] or SHAPES.ROUND
 	local s, c = 0, 1
 	if rotate then s, c = sin(facing), cos(facing) end
@@ -240,7 +284,7 @@ local function update()
 	local hiThickness = baseThickness * 1.8
 	local hiColor = p.highlightColor
 
-	used = 0
+	used, usedC = 0, 0
 	for i = 1, n do
 		local j = (i == n) and 1 or i + 1
 		local isLeg = legA and ((i == legA and j == legB) or (i == legB and j == legA))
@@ -249,10 +293,43 @@ local function update()
 		else
 			thickness, color = baseThickness, baseColor
 		end
-		drawSegment(shape, nx[i], ny[i], nx[j], ny[j])
+		local x0, y0, x1, y1 = trimmed(nx[i], ny[i], nx[j], ny[j], gap)
+		if x0 then drawSegment(shape, x0, y0, x1, y1) end
 	end
 	thickness, color = baseThickness, baseColor
-	hideFrom(used + 1)
+
+	-- side nodes: small outlined squares where they fall inside the minimap
+	local usedM = 0
+	local size = (p.minimapLineWidth + 3) / sc
+	local edge = 1 / sc
+	for i, pk in ipairs(r.pickups or {}) do
+		if pwx[i] then
+			local dx, dy = px - pwx[i], py - pwy[i]
+			if rotate then dx, dy = dx * c - dy * s, dx * s + dy * c end
+			local mx, my = dx * inv, dy * inv
+			if insideShape(shape, mx, my) then
+				for layer = 1, 2 do
+					usedM = usedM + 1
+					local t = marks[usedM]
+					if not t then
+						t = overlay:CreateTexture(nil, "OVERLAY", nil, layer)
+						marks[usedM] = t
+					end
+					if layer == 1 then
+						t:SetColorTexture(0, 0, 0, 0.8)
+						t:SetSize(size + 2 * edge, size + 2 * edge)
+					else
+						t:SetColorTexture(baseColor.r, baseColor.g, baseColor.b, 1)
+						t:SetSize(size, size)
+					end
+					t:ClearAllPoints()
+					t:SetPoint("CENTER", overlay, "CENTER", mx * hw, -my * hh)
+					t:Show()
+				end
+			end
+		end
+	end
+	hideFrom(used + 1, usedC + 1, usedM + 1)
 end
 
 ---------------------------------------------------------------------------

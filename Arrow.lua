@@ -36,6 +36,7 @@ local CATCHUP = 10        -- after leaving a target unreached, look this many st
 -- GM2 records your position when you mined, up to ~5 yd from the node: 9 + 5 < 15.
 local DETECT_RANGE = 9
 local ABSENT_DELAY = 1.0  -- seconds with nothing soft-targeted in range = node is not there
+local SIDE_HINT = 60      -- yards: mention a side node on the current leg within this range
 local UPDATE_INTERVAL = 0.05
 local ARROW_ATLAS = "Navigation-Tracked-Arrow"
 
@@ -184,9 +185,12 @@ end
 function GR:SetTargetIndex(index)
 	local t, route = self.target, currentRoute()
 	if not t or not route then return end
+	-- learning: leaving a stop where detection saw a node counts as "it was there"
+	-- (mined stops were already recorded by OnNodeGathered; the per-stop debounce stops doubles)
+	if t.stop and t.seen then self:RecordStopVisit(t.zone, t.stop, true) end
 	t.index = wrap(index, #route.stops)
 	local s = route.stops[t.index]
-	t.coord, t.x, t.y, t.reached = s.coord, s.x, s.y, false
+	t.stop, t.x, t.y, t.reached = s, s.x, s.y, false
 	t.wx = nil -- world coords recomputed lazily
 	t.minDist, t.absentSince, t.state, t.seen = nil, nil, nil, false
 	notifyTargetChanged()
@@ -245,8 +249,9 @@ local function onRouteUpdated(zone, route)
 		return
 	end
 	for i, s in ipairs(route.stops) do
-		if s.coord == t.coord then
-			t.index = i
+		if s == t.stop then
+			t.index, t.x, t.y = i, s.x, s.y
+			t.wx = nil -- the stop's centre may have moved slightly
 			notifyTargetChanged()
 			return
 		end
@@ -262,21 +267,38 @@ function GR:OnNodeGathered(zone, coord)
 	if lastObj.id and GetTime() - lastObj.time < 6 and not self:IsMiningObject(lastObj.id) then
 		self.db.global.learnedObjects[lastObj.id] = true
 	end
-	local t, route = self.target, currentRoute()
-	if not t or not route or t.zone ~= zone then return end
+	local route = self.routes[zone]
+	if not route or not route.stops or #route.stops == 0 then return end
 	local w, h = zoneYards(zone)
 	if not w then return end
 	local gx, gy = GatherMate:DecodeLoc(coord)
-	-- the stop nearest to where we mined (GM2 records the player's position, a few yards from
-	-- the node); the target wins near-ties so a slightly off recording still counts for it
-	local best, bestD, targetD
-	for i, s in ipairs(route.stops) do
-		local dx, dy = (s.x - gx) * w, (s.y - gy) * h
-		local d = sqrt(dx * dx + dy * dy)
-		if i == t.index then targetD = d end
-		if d <= GATHER_MATCH and (not bestD or d < bestD) then best, bestD = i, d end
+	-- the spawn point nearest to where we mined (GM2 records the player's position, a few
+	-- yards from the node), among ring stops and side nodes
+	local bestStop, bestMember, bestD, ringIndex
+	local function consider(s, idx)
+		for _, m in ipairs(s.members) do
+			local dx, dy = (m.x - gx) * w, (m.y - gy) * h
+			local d = sqrt(dx * dx + dy * dy)
+			if d <= GATHER_MATCH and (not bestD or d < bestD) then
+				bestStop, bestMember, bestD, ringIndex = s, m, d, idx
+			end
+		end
 	end
-	if not best then return end
+	for i, s in ipairs(route.stops) do consider(s, i) end
+	for _, pk in ipairs(route.pickups or {}) do consider(pk.stop, nil) end
+	if not bestStop then return end
+	self:RecordStopVisit(zone, bestStop, true, bestMember) -- learning: a node was here
+
+	local t = self.target
+	if not t or t.zone ~= zone or not ringIndex then return end -- side node: the arrow stays put
+	-- the target wins near-ties so a slightly off recording still counts for it
+	local targetD
+	for _, m in ipairs(route.stops[t.index].members) do
+		local dx, dy = (m.x - gx) * w, (m.y - gy) * h
+		local d = sqrt(dx * dx + dy * dy)
+		if not targetD or d < targetD then targetD = d end
+	end
+	local best = ringIndex
 	if targetD and targetD <= GATHER_MATCH and targetD <= bestD + TIE_SLACK then best = t.index end
 	-- stops recorded at the same spot (shared spawn point of two ore types) were this one node
 	local n, k = #route.stops, best + t.dir
@@ -292,7 +314,7 @@ end
 ---------------------------------------------------------------------------
 -- Panel
 ---------------------------------------------------------------------------
-local panel, arrowTex, arrowLines, nameText, infoText, icon
+local panel, arrowTex, arrowLines, nameText, infoText, loopText, sessionText, icon
 local elapsedSince = 0
 local lastZone
 
@@ -355,7 +377,7 @@ end
 
 local function createPanel()
 	panel = CreateFrame("Frame", "GatherRoutesArrowFrame", UIParent, "BackdropTemplate")
-	panel:SetSize(210, 62)
+	panel:SetSize(236, 98)
 	panel:SetFrameStrata("MEDIUM")
 	panel:SetClampedToScreen(true)
 	if panel.SetBackdrop then
@@ -381,7 +403,7 @@ local function createPanel()
 
 	local af = CreateFrame("Frame", nil, panel)
 	af:SetSize(48, 48)
-	af:SetPoint("LEFT", panel, "LEFT", 7, 0)
+	af:SetPoint("TOPLEFT", panel, "TOPLEFT", 7, -6)
 	panel.arrowFrame = af
 	local hasAtlas = C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(ARROW_ATLAS)
 	if hasAtlas then
@@ -410,7 +432,28 @@ local function createPanel()
 
 	infoText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 	infoText:SetPoint("TOPLEFT", icon, "BOTTOMLEFT", 0, -3)
+	infoText:SetPoint("RIGHT", panel, "RIGHT", -6, 0)
 	infoText:SetJustifyH("LEFT")
+	infoText:SetWordWrap(false)
+
+	loopText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	loopText:SetPoint("TOPLEFT", infoText, "BOTTOMLEFT", 0, -3)
+	loopText:SetPoint("RIGHT", panel, "RIGHT", -6, 0)
+	loopText:SetJustifyH("LEFT")
+	loopText:SetWordWrap(false)
+
+	sessionText = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	sessionText:SetPoint("TOPLEFT", loopText, "BOTTOMLEFT", 0, -3)
+	sessionText:SetPoint("RIGHT", panel, "RIGHT", -6, 0)
+	sessionText:SetJustifyH("LEFT")
+	sessionText:SetWordWrap(false)
+
+	local prevLoop = makeButton("<", "Previous loop", function() GR:CycleLoop(-1) end)
+	prevLoop:SetSize(22, 18)
+	prevLoop:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 6, 6)
+	local nextLoop = makeButton(">", "Next loop", function() GR:CycleLoop(1) end)
+	nextLoop:SetSize(22, 18)
+	nextLoop:SetPoint("LEFT", prevLoop, "RIGHT", 2, 0)
 
 	local skip = makeButton("Skip", "Skip to the next node on the route", function() GR:SkipTarget(1) end)
 	skip:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -6, 6)
@@ -465,6 +508,8 @@ function GR:EvaluateAdvance(t, route, zone, px, py, dist)
 		elseif s == "absent" then
 			t.absentSince = t.absentSince or now
 			if now - t.absentSince >= ABSENT_DELAY then
+				self:RecordStopVisit(zone, route.stops[t.index], false) -- learning: spot was empty
+				t.seen = false -- it's gone now (taken, or never there): don't record it as found
 				self:SkipTarget(1)
 				return true
 			end
@@ -523,6 +568,28 @@ function GR:EvaluateAdvance(t, route, zone, px, py, dist)
 	return false
 end
 
+-- Distance (yards) to the nearest side node hanging off the leg you're on, if within
+-- SIDE_HINT yards. Segment j joins ring stops j and j+1; walking prev -> target, that is
+-- j = target-1 going forward (dir 1) and j = target going backward (dir -1).
+function GR:NearestSideNode(route, zone, t, px, py)
+	local pickups = route.pickups
+	if not pickups or #pickups == 0 then return nil end
+	local n = #route.stops
+	local seg = t.dir == 1 and wrap(t.index - 1, n) or t.index
+	local best
+	for _, pk in ipairs(pickups) do
+		if pk.seg == seg then
+			local x, y = HBD:GetWorldCoordinatesFromZone(pk.stop.x, pk.stop.y, zone)
+			if x then
+				local dx, dy = px - x, py - y
+				local d = sqrt(dx * dx + dy * dy)
+				if d <= SIDE_HINT and (not best or d < best) then best = d end
+			end
+		end
+	end
+	return best
+end
+
 -- Recompute the arrow (throttled from OnUpdate; force = immediate).
 function GR:UpdateArrowPanel(force)
 	if not panel then return end
@@ -545,9 +612,26 @@ function GR:UpdateArrowPanel(force)
 	local stop = route.stops[t.index]
 
 	local nodeType = route.nodeType
-	nameText:SetText(GatherMate:GetNameForNode(nodeType, stop.nodeID) or "?")
+	local name = GatherMate:GetNameForNode(nodeType, stop.nodeID) or "?"
+	if #stop.members > 1 then name = name .. string.format(" |cffaaaaaa(+%d)|r", #stop.members - 1) end
+	nameText:SetText(name)
 	local tex = GatherMate.nodeTextures and GatherMate.nodeTextures[nodeType] and GatherMate.nodeTextures[nodeType][stop.nodeID]
 	icon:SetTexture(tex)
+
+	-- loop line: which loop, its estimated rate and your measured rate on it
+	local cand = route.candidates and route.candidates[route.loopIndex or 1]
+	local measured = cand and self:MeasuredRate(route, cand)
+	local mine = measured and string.format("  ·  |cff66ddffyou %.1f|r", measured) or ""
+	if route.mode == "loop" then
+		loopText:SetFormattedText("Loop %d/%d  ·  ~%.1f ores/min%s", route.loopIndex or 1, #route.candidates,
+			route.rate or 0, mine)
+	else
+		loopText:SetFormattedText("Whole zone  ·  ~%.1f ores/min%s", route.rate or 0, mine)
+	end
+	local ores, minutes, rate = self:SessionStats()
+	local session = rate and string.format("Session %d ores  ·  %.1f/min", ores, rate)
+		or string.format("Session %d ores  ·  %d min", ores, floor(minutes))
+	sessionText:SetText(session)
 
 	if not t.wx then
 		t.wx, t.wy, t.winst = HBD:GetWorldCoordinatesFromZone(stop.x, stop.y, zone)
@@ -569,6 +653,9 @@ function GR:UpdateArrowPanel(force)
 		status = "  ·  |cff33ff33node here|r"
 	elseif t.state == "checking" then
 		status = "  ·  |cffaaaaaachecking...|r"
+	else
+		local sd = self:NearestSideNode(route, zone, t, px, py)
+		if sd then status = string.format("  ·  |cffff66ccside node %d yd|r", floor(sd + 0.5)) end
 	end
 	infoText:SetText(string.format("%d yd  ·  stop %d / %d%s", floor(dist + 0.5), t.index, #route.stops, status))
 
@@ -617,12 +704,15 @@ function GR:InitArrow()
 	driver:SetScript("OnUpdate", function(_, elapsed)
 		elapsedSince = elapsedSince + elapsed
 		if elapsedSince < UPDATE_INTERVAL then return end
+		local dt = elapsedSince
 		elapsedSince = 0
 		local zone = GR:GetCurrentZone()
 		if zone ~= lastZone then
 			lastZone = zone
 			if GR.target and GR.target.zone ~= zone then GR.target = nil end
 		end
+		local px, py = HBD:GetPlayerWorldPosition()
+		if px and not isSecret(px) then GR:TickSession(dt, zone, px, py) end
 		GR:UpdateArrowPanel()
 	end)
 end

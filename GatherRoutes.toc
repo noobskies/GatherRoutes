@@ -4,7 +4,7 @@
 ## Author: noobskies
 ## X-License: MIT
 ## X-Website: https://github.com/noobskies/GatherRoutes
-## Version: 0.1.0
+## Version: 0.2.0
 ## AllowLoadGameType: mainline
 ## Dependencies: GatherMate2
 ## OptionalDeps: TomTom
@@ -15,7 +15,9 @@
 ## AddonCompartmentFunc: GatherRoutes_OnCompartmentClick
 
 Tour.lua
+Loops.lua
 GatherRoutes.lua
+Stats.lua
 Route.lua
 WorldMap.lua
 WorldMap.xml

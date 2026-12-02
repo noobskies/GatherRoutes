@@ -11,6 +11,7 @@ BINDING_NAME_GATHERROUTES_SKIP = "Skip to next node"
 BINDING_NAME_GATHERROUTES_BACK = "Back to previous node"
 BINDING_NAME_GATHERROUTES_REVERSE = "Reverse route direction"
 BINDING_NAME_GATHERROUTES_SYNC = "Target nearest node"
+BINDING_NAME_GATHERROUTES_NEXTLOOP = "Next farm loop"
 
 local APP = "GatherRoutes"
 local PARENT = "GatherMate 2" -- must match GatherMate2\Config.lua's AddToBlizOptions name
@@ -46,8 +47,43 @@ local function routeSummary()
 		return string.format("%s: building route... (filter: %s)", label, desc)
 	end
 	local skill = GR:GetMiningSkill()
-	return string.format("%s: %d stops, %d yd per loop. Filter: %s.%s", label, #route.stops,
-		math.floor(route.length), desc, skill and ("  Mining skill: " .. skill) or "")
+	local what = route.mode == "loop"
+		and string.format("farm loop %d of %d", route.loopIndex or 1, #route.candidates) or "whole zone"
+	return string.format("%s: %s, %d stops + %d side nodes, %d yd, ~%.1f ores/min. Filter: %s.%s", label, what,
+		#route.stops, #(route.pickups or {}), math.floor(route.length), route.rate or 0, desc,
+		skill and ("  Mining skill: " .. skill) or "")
+end
+
+local function currentRoute()
+	local zone = GR:GetCurrentZone()
+	return zone and GR.routes[zone], zone
+end
+
+-- "Loop 1: 51 stops, 3.7k yd, ~2.3/min (you 1.9)" for each candidate in the current zone
+local function loopValues()
+	local route = currentRoute()
+	local values = {}
+	if route and route.mode == "loop" then
+		for i, c in ipairs(route.candidates) do
+			local measured = GR:MeasuredRate(route, c)
+			values[i] = string.format("Loop %d: %d stops, %.1fk yd, ~%.1f ores/min%s", i, #c.stops, c.length / 1000,
+				c.rate, measured and string.format(" (you %.1f)", measured) or "")
+		end
+	end
+	return values
+end
+
+local function learningSummary()
+	local spots, visits, finds, p0 = GR:LearningSummary()
+	local ores, minutes, rate = GR:SessionStats()
+	local lines = {
+		string.format("Learned from %d observations at %d spawn spots; %d%% had a node. Unknown spots are planned at %d%%.",
+			visits, spots, visits > 0 and math.floor(finds / visits * 100 + 0.5) or 0, math.floor(p0 * 100 + 0.5)),
+		string.format("This session: %d ores in %d active minutes%s.", ores, math.floor(minutes),
+			rate and string.format(", %.1f ores/min", rate) or ""),
+		"Every node you mine and every spot detection finds empty is recorded. Re-plan to use what's been learned.",
+	}
+	return table.concat(lines, "\n")
 end
 
 local function oreValues()
@@ -68,8 +104,79 @@ local options = {
 			type = "description", order = 1, fontSize = "medium",
 			name = function() return routeSummary() end,
 		},
+		plan = {
+			type = "group", inline = true, order = 5, name = "Farm loops",
+			args = {
+				mode = {
+					type = "select", order = 1, name = "Route type",
+					values = { loop = "Best farm loops", zone = "Whole zone (every spawn point)" },
+					sorting = { "loop", "zone" },
+					get = function() return P().routeMode end,
+					set = function(_, v) P().routeMode = v; GR:RequestBuild(nil, true) end,
+				},
+				length = {
+					type = "select", order = 2, name = "Loop length",
+					values = { short = "Short (3-5 min)", medium = "Medium (6-10 min)", long = "Long (10-16 min)" },
+					sorting = { "short", "medium", "long" },
+					disabled = function() return P().routeMode ~= "loop" end,
+					get = function() return P().loopLength end,
+					set = function(_, v) P().loopLength = v; GR:RequestBuild(nil, true) end,
+				},
+				loop = {
+					type = "select", order = 3, width = "full", name = "Loop in this zone",
+					desc = "The best loops for the chosen length, best first. Numbers on the world map match. "
+						.. "Pick by what the data can't see: crowding, elites, terrain.",
+					values = loopValues,
+					hidden = function() local r = currentRoute(); return not r or r.mode ~= "loop" end,
+					get = function() local r = currentRoute(); return r and r.loopIndex end,
+					set = function(_, v) local _, zone = currentRoute(); GR:SelectLoop(zone, v) end,
+				},
+				speed = {
+					type = "select", order = 4, name = "Planning speed",
+					values = { [7] = "On foot", [11.2] = "60% mount", [14] = "100% mount" },
+					sorting = { 7, 11.2, 14 },
+					get = function() return P().travelSpeed end,
+					set = function(_, v) P().travelSpeed = v; GR:RequestBuild(nil, true) end,
+				},
+				gather = {
+					type = "range", order = 5, name = "Seconds per node", min = 2, max = 12, step = 0.5,
+					desc = "Dismount, cast and loot time per node. Higher values favour routes with fewer, denser stops.",
+					get = function() return P().gatherTime end,
+					set = function(_, v) P().gatherTime = v; GR:RequestBuild(nil, true) end,
+				},
+				corridor = {
+					type = "range", order = 6, name = "Side-node distance (yd)", min = 0, max = 60, step = 5,
+					desc = "Spawn points this close to the loop are ridden past and only visited when a node is up. 0 = every stop is on the loop.",
+					get = function() return P().corridor end,
+					set = function(_, v) P().corridor = v; GR:RequestBuild(nil, true) end,
+				},
+			},
+		},
+		learning = {
+			type = "group", inline = true, order = 8, name = "Learning",
+			args = {
+				summary = {
+					type = "description", order = 1, fontSize = "medium",
+					name = function() return learningSummary() end,
+				},
+				replan = {
+					type = "execute", order = 2, name = "Re-plan now",
+					desc = "Re-plan every route using what's been learned about each spawn spot.",
+					func = function() GR:Replan() end,
+				},
+				resetSession = {
+					type = "execute", order = 3, name = "Reset session",
+					func = function() GR:ResetSession(); GR:NotifyConfig() end,
+				},
+				resetLearning = {
+					type = "execute", order = 4, name = "Forget learned data",
+					confirm = true, confirmText = "Forget everything GatherRoutes has learned about spawn spots and loop rates?",
+					func = function() GR:ResetLearning(); GR:Replan() end,
+				},
+			},
+		},
 		route = {
-			type = "group", inline = true, order = 10, name = "Route",
+			type = "group", inline = true, order = 10, name = "Ores",
 			args = {
 				filter = {
 					type = "select", order = 1, width = "double", name = "Ores to route",
@@ -144,6 +251,32 @@ local options = {
 					desc = "Color of the route segment you are walking now, on both maps.",
 					get = colorGetter("highlightColor"),
 					set = colorSetter("highlightColor", refreshMaps),
+				},
+			},
+		},
+		lines = {
+			type = "group", inline = true, order = 25, name = "Line readability",
+			args = {
+				outline = {
+					type = "toggle", order = 1, name = "Dark outline",
+					desc = "Draw a thin dark edge under route lines so they stand out on any terrain.",
+					get = function() return P().lineOutline end,
+					set = function(_, v) P().lineOutline = v; refreshMaps() end,
+				},
+				gap = {
+					type = "toggle", order = 2, name = "Gap around nodes",
+					desc = "Stop lines a few pixels short of each node so ore icons are never covered.",
+					get = function() return P().nodeGap end,
+					set = function(_, v) P().nodeGap = v; refreshMaps() end,
+				},
+				resetColors = {
+					type = "execute", order = 3, name = "Reset colours",
+					desc = "Teal route and magenta current leg: colours no ore icon uses.",
+					func = function()
+						local p = P()
+						p.mapLineColor, p.minimapLineColor, p.highlightColor = nil, nil, nil -- AceDB defaults return
+						refreshMaps()
+					end,
 				},
 			},
 		},

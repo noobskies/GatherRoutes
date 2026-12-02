@@ -11,4 +11,7 @@
 	<Binding name="GATHERROUTES_SYNC" category="ADDONS">
 		GatherRoutes:SyncTarget()
 	</Binding>
+	<Binding name="GATHERROUTES_NEXTLOOP" category="ADDONS">
+		GatherRoutes:CycleLoop(1)
+	</Binding>
 </Bindings>

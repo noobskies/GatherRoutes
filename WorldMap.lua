@@ -13,6 +13,9 @@
 local ADDON_NAME, ns = ...
 local GR = _G.GatherRoutes
 
+local sqrt = math.sqrt
+local NODE_GAP_PX = 8  -- lines stop this many screen pixels short of a stop (GM2 icons are ~12 px)
+local OUTLINE_PX = 1.5 -- dark casing either side of each line
 local TEMPLATE = "GatherRoutesWorldMapOverlayTemplate"
 local PREFERRED_LEVEL = "PIN_FRAME_LEVEL_DIG_SITES"
 local FALLBACK_LEVEL = "PIN_FRAME_LEVEL_AREA_POI"
@@ -49,7 +52,9 @@ end
 
 function Overlay:OnReleased()
 	self.route = nil
-	for _, line in ipairs(self.lines or {}) do line:Hide() end
+	for _, pool in ipairs({ self.lines, self.casings, self.marks, self.labels }) do
+		for _, r in ipairs(pool or {}) do r:Hide() end
+	end
 end
 
 -- Never scale the overlay itself (global pin scale would misalign it); it must match the canvas 1:1.
@@ -65,32 +70,30 @@ function Overlay:ApplyCurrentPosition()
 	self:SetSize(canvas:GetWidth(), canvas:GetHeight())
 end
 
-function Overlay:GetLine(i)
-	local line = self.lines[i]
-	if not line then
-		line = self:CreateLine(nil, "ARTWORK")
-		self.lines[i] = line
+-- Region pools: coloured lines over dark casings, side-node markers, loop number labels.
+local function pooled(self, poolName, i, make)
+	self[poolName] = self[poolName] or {}
+	local r = self[poolName][i]
+	if not r then
+		r = make()
+		self[poolName][i] = r
 	end
-	return line
+	return r
 end
 
-function Overlay:LineThickness()
+function Overlay:CanvasScale()
 	local scale = self:GetMap():GetCanvasScale() or 1
-	if scale <= 0 then scale = 1 end
-	return GR.db.profile.mapLineWidth / scale
-end
-
-function Overlay:UpdateThickness()
-	local t = self:LineThickness()
-	for i = 1, (self.drawn or 0) do
-		local line = self.lines[i]
-		line:SetThickness(line == self.legLine and t * 1.8 or t)
-	end
+	return scale > 0 and scale or 1
 end
 
 -- Pin-level canvas hooks (some client versions notify pins, others only providers; handle both).
+-- Line width, the gap around nodes and the outline are in screen pixels, so redraw on zoom.
 function Overlay:OnCanvasScaleChanged()
-	self:UpdateThickness()
+	self:Draw()
+end
+
+function Overlay:UpdateThickness()
+	self:Draw()
 end
 
 function Overlay:OnCanvasSizeChanged()
@@ -98,34 +101,125 @@ function Overlay:OnCanvasSizeChanged()
 	self:Draw()
 end
 
+-- One segment between canvas points, trimmed by `gap` at both ends so node icons stay clear,
+-- with an optional dark casing underneath for contrast on any terrain.
+function Overlay:Segment(ax, ay, bx, by, color, width, gap, outline)
+	local dx, dy = bx - ax, by - ay
+	local len = sqrt(dx * dx + dy * dy)
+	if len <= 2 * gap + 0.01 then return end
+	local ux, uy = dx / len, dy / len
+	ax, ay, bx, by = ax + ux * gap, ay + uy * gap, bx - ux * gap, by - uy * gap
+	if outline > 0 then
+		self.nCasing = self.nCasing + 1
+		local c = pooled(self, "casings", self.nCasing, function() return self:CreateLine(nil, "BORDER") end)
+		c:SetColorTexture(0, 0, 0, 0.6 * color.a)
+		c:SetThickness(width + 2 * outline)
+		c:SetStartPoint("TOPLEFT", self, ax, -ay)
+		c:SetEndPoint("TOPLEFT", self, bx, -by)
+		c:Show()
+	end
+	self.nLine = self.nLine + 1
+	local l = pooled(self, "lines", self.nLine, function() return self:CreateLine(nil, "ARTWORK") end)
+	l:SetColorTexture(color.r, color.g, color.b, color.a)
+	l:SetThickness(width)
+	l:SetStartPoint("TOPLEFT", self, ax, -ay)
+	l:SetEndPoint("TOPLEFT", self, bx, -by)
+	l:Show()
+end
+
+function Overlay:Marker(x, y, color, size, outline)
+	self.nMark = self.nMark + 1
+	local border = pooled(self, "marks", self.nMark, function() return self:CreateTexture(nil, "OVERLAY", nil, 1) end)
+	border:SetColorTexture(0, 0, 0, 0.8)
+	border:SetSize(size + 2 * outline, size + 2 * outline)
+	border:ClearAllPoints()
+	border:SetPoint("CENTER", self, "TOPLEFT", x, -y)
+	border:Show()
+	self.nMark = self.nMark + 1
+	local fill = pooled(self, "marks", self.nMark, function() return self:CreateTexture(nil, "OVERLAY", nil, 2) end)
+	fill:SetColorTexture(color.r, color.g, color.b, 1)
+	fill:SetSize(size, size)
+	fill:ClearAllPoints()
+	fill:SetPoint("CENTER", self, "TOPLEFT", x, -y)
+	fill:Show()
+end
+
+function Overlay:Label(x, y, text, color, scale)
+	self.nLabel = self.nLabel + 1
+	local fs = pooled(self, "labels", self.nLabel, function()
+		local f = self:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+		f:SetShadowOffset(1, -1)
+		return f
+	end)
+	fs:SetText(text)
+	fs:SetTextColor(color.r, color.g, color.b, 1)
+	fs:ClearAllPoints()
+	-- (x, y) are canvas units. With the label scaled by 1/scale (constant on-screen size),
+	-- its anchor offsets are in its own units, i.e. canvas units * scale; 10 = ~10 px above.
+	if fs.SetScale then
+		fs:SetScale(1 / scale)
+		fs:SetPoint("BOTTOM", self, "TOPLEFT", x * scale, -y * scale + 10)
+	else
+		fs:SetPoint("BOTTOM", self, "TOPLEFT", x, -y + 10 / scale)
+	end
+	fs:Show()
+end
+
 function Overlay:Draw()
-	local route, used = self.route, 0
+	local route = self.route
+	self.nLine, self.nCasing, self.nMark, self.nLabel = 0, 0, 0, 0
 	local canvas = self:GetMap():GetCanvas()
 	local W, H = canvas:GetWidth(), canvas:GetHeight()
 	if route and W > 0 and H > 0 and #route.stops >= 2 then
 		local p = GR.db.profile
+		local scale = self:CanvasScale()
+		local width = p.mapLineWidth / scale
+		local gap = (p.nodeGap and NODE_GAP_PX or 0) / scale
+		local outline = (p.lineOutline and OUTLINE_PX or 0) / scale
 		local base, hi = p.mapLineColor, p.highlightColor
-		local thickness = self:LineThickness()
+
+		-- other candidate loops: faint, numbered, so you can see what you'd switch to
+		if route.candidates and #route.candidates > 1 then
+			local faint = { r = base.r, g = base.g, b = base.b, a = base.a * 0.4 }
+			for ci, c in ipairs(route.candidates) do
+				if ci ~= route.loopIndex and #c.stops >= 2 then
+					local n = #c.stops
+					for i = 1, n do
+						local a, b = c.stops[i], c.stops[i == n and 1 or i + 1]
+						self:Segment(a.x * W, a.y * H, b.x * W, b.y * H, faint, width * 0.6, gap, 0)
+					end
+				end
+				-- number label above each loop's northernmost stop
+				local top
+				for _, s in ipairs(c.stops) do if not top or s.y < top.y then top = s end end
+				if top then
+					self:Label(top.x * W, top.y * H, tostring(ci), ci == route.loopIndex and hi or base, scale)
+				end
+			end
+		end
+
+		-- the selected loop, current leg highlighted
 		local stops, n = route.stops, #route.stops
 		local legA, legB = GR:GetCurrentLeg(route.zone)
-		self.legLine = nil
 		for i = 1, n do
 			local j = (i == n) and 1 or i + 1
 			local a, b = stops[i], stops[j]
 			local isLeg = legA and ((i == legA and j == legB) or (i == legB and j == legA))
-			local c = isLeg and hi or base
-			used = used + 1
-			local line = self:GetLine(used)
-			if isLeg then self.legLine = line end
-			line:SetColorTexture(c.r, c.g, c.b, c.a)
-			line:SetThickness(isLeg and thickness * 1.8 or thickness)
-			line:SetStartPoint("TOPLEFT", self, a.x * W, -a.y * H)
-			line:SetEndPoint("TOPLEFT", self, b.x * W, -b.y * H)
-			line:Show()
+			self:Segment(a.x * W, a.y * H, b.x * W, b.y * H, isLeg and hi or base,
+				isLeg and width * 1.8 or width, gap, outline)
+		end
+
+		-- side nodes: small squares, ridden past and only visited when a node is up
+		local mark = (p.mapLineWidth + 3) / scale
+		for _, pk in ipairs(route.pickups or {}) do
+			self:Marker(pk.stop.x * W, pk.stop.y * H, base, mark, outline > 0 and outline or 1 / scale)
 		end
 	end
-	for i = used + 1, #self.lines do self.lines[i]:Hide() end
-	self.drawn = used
+	for _, pool in ipairs({ { self.lines, self.nLine }, { self.casings, self.nCasing },
+		{ self.marks, self.nMark }, { self.labels, self.nLabel } }) do
+		local list, used = pool[1], pool[2]
+		for i = used + 1, #(list or {}) do list[i]:Hide() end
+	end
 end
 
 ---------------------------------------------------------------------------

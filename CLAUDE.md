@@ -42,15 +42,41 @@ All in `..\GatherMate2\GatherMate2.lua` unless noted.
   - Minimap placement with rotation, minimap shape and zoom handling: lines 482-556; player position updates around lines 600-660.
 - Imported data: `..\GatherMate2_Data\forever\MiningData.lua` defines `GatherMateData2MineDB[zone][coord] = nodeID`. GM2's importer merges it into the user's DB, so read GM2's DB, not this table. Forever zones use classic-era uiMapIDs (for example 1411 Durotar).
 
-## Planned architecture (v1)
-TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display modules. Files share the addon namespace (`local ADDON_NAME, ns = ...`) and `_G.GatherRoutes` (`GR`).
+## Architecture
+TOC load order: `Tour.lua`, `Loops.lua`, `GatherRoutes.lua`, `Stats.lua`, `Route.lua`, then display modules (`WorldMap.lua`/`.xml`, `Minimap.lua`, `Arrow.lua`, `Config.lua`). Files share the addon namespace (`local ADDON_NAME, ns = ...`) and `_G.GatherRoutes` (`GR`).
+
+### Farm loops (v0.2, 2026-12-02)
+Why: the first version visited every spawn point in the zone. Compared with method.gg's hand-made Forever routes, that was 50–100% worse in expected ores/min. GM2 data are spawn **points**, only ~1 in 4 of which is live at a time. Method's routes are smooth 5–10 minute rings through dense pockets.
+- `Loops.lua` (pure, ported line-for-line in `tools/test_loops.py`):
+  - **Stops:** spawn points within 25 yd are merged into one stop (`MergeStops`). Stop value `v` = 1 − Π(1 − p_member).
+  - **Growth (`Plan`):** grow rings from up to 60 seed stops by cheapest insertion per expected node. Keep the best value-per-yard snapshot whose length is within [lmin, lmax].
+  - **Refine:** polish each ring with `Tour.Solve`, then *straighten*. A ring stop becomes a **side node** when the yards saved exceed its expected detour (v·2·distance to the new segment) plus the detour change of side nodes already hanging off the merged segments. Those side nodes must stay within `corridor`, which makes each step strictly improving; this was enforced after the test caught a regression.
+  - **Side nodes:** `AssignPickups` adds every non-ring stop within `corridor` yards as a side node.
+  - **Score:** rate = value / ((ring + Σv·2·detour)/speed + value·gather) × 60.
+  - **Choice:** the top 3 by rate with ≤30% overlap are offered.
+  - **Whole zone:** `WholeZone` puts every stop on the ring (zone mode).
+- `Stats.lua`: learning and rates.
+  - **Per cell (200×200 per zone):** visits/finds give p = (f + p0·4)/(v + 4). p0 is learned globally (prior 0.25, weight 10).
+  - **What's recorded:** mined → found; detection empty → not found for every member; detection saw a node and you moved on → found. Debounced 90 s per stop.
+  - **Clocks:** the session clock pauses after 45 s idle. Time and ores are also credited per loop signature (zone:lengthClass:rough centre) for a measured ores/min.
+  - **Re-planning is explicit** (`GR:Replan()` bumps `planEpoch` in the cache key), so routes don't shift mid-loop.
+- `Route.lua`:
+  - **Route shape:** `{mode, allStops, candidates, loopIndex, stops, pickups, length, rate, seconds, opts}`.
+  - **Display modules** use `route.stops` (ring, travel order) and `route.pickups` (`{stop, detour, seg}`; seg j = between ring stops j and j+1).
+  - **Selection:** `GR:SelectLoop(zone, i)` / `GR:CycleLoop(±1)`, remembered in `profile.loopChoice[zone]`.
+  - **Reconcile** works per spawn point inside stops: moved members are patched in place, new points join the nearest stop or become a new stop, and empty stops are dropped. Then side nodes are reassigned and candidates re-scored, with no re-plan.
+- **Settings in the cache key:** routeMode (`loop`/`zone`), loopLength (short 3–5 / medium 6–10 / long 10–16 min), travelSpeed (planning yd/s), gatherTime and corridor. Changing any of them rebuilds the route.
+- **Panel:** shows "Loop k/n · ~x ores/min · you y", the session ores/min, `<`/`>` loop buttons, and a "side node N yd" hint for side nodes on the current leg. The arrow only follows ring stops. Mining a side node is recorded but doesn't move the arrow.
+- **Maps:** the selected loop has a dark casing (`lineOutline`) and gaps at nodes (`nodeGap`; lines stop ~7–8 px short so ore icons stay visible). The other candidates are drawn faint with number labels; side nodes are small squares.
+  - **Default colours** are teal (route) and magenta (current leg). The user reported orange/yellow lines hiding the gold ore icon.
+- **Results (offline, classic zone sizes, 60% mount):** best medium loops are +20–60% expected ores/min over whole-zone, and short loops up to +90% (Durotar 1.42 → 2.71). The planner picks dense pockets including starter areas and caves. Method avoids some of those for crowding and elites, which the data can't see, so the user chooses among the 3.
+
+### Modules
 - `Tour.lua` (**done**): pure solver, `ns.Tour.Solve(X, Y, checkpoint)` → `order, length`. Nearest-neighbor, then 2-opt + Or-opt (segments of 1-3) until neither improves. `checkpoint()` is called every 256 inner iterations so the caller can yield.
-- `GatherRoutes.lua` (**done**): addon object, AceDB `GatherRoutesDB` (profile: `nodeType`, `oreFilter` = skill|all|custom, `customOres`), slash commands, compartment launcher.
-- `Route.lua` (**done**):
-  - `GR:GetRoute(zone)` returns `{zone, nodeType, key, length, built, solveMs, stops = {{coord,nodeID,x,y},...}}` (closed loop) or nil and queues a build.
-  - Full solves run in a coroutine with a 6 ms/frame budget and fire the AceEvent message `GatherRoutes_RouteUpdated (zone, route)`. **Display modules should listen for this message.**
-  - Small GM2 changes go through `GR:Reconcile`: moved nodes (≤25 yd) are patched in place, new nodes get cheapest insertion, and vanished nodes are dropped. The loop order stays stable, which matters for the arrow. More than 5 changes triggers a full solve.
-  - The cache key is nodeType + filter + allowed ore IDs, so a skill-up that unlocks an ore rebuilds the route.
+- `GatherRoutes.lua` (**done**): addon object, AceDB `GatherRoutesDB`, slash commands, compartment launcher.
+- `Route.lua` (**done**; see Farm loops above):
+  - Builds run in a coroutine with a 6 ms/frame budget and fire the AceEvent message `GatherRoutes_RouteUpdated (zone, route)`. **Display modules should listen for this message.**
+  - The cache key (`GR:CurrentKey()`) covers nodeType, filter, allowed ore IDs, route settings and planEpoch, so a skill-up that unlocks an ore rebuilds the route.
   - `ORE_SKILL` holds **classic** Mining requirements per GM2 node ID, unverified on Forever. 4201 Heavy Thorium is set to 300, a best guess from Forever's "Smelt Heavy Thorium" being orange at 300 (CraftersJournal data).
   - Skill comes from `GetProfessions`/`GetProfessionInfo` with skillLine 186.
   - Helpers: `GR:GetClosestRouteIndex(route, x, y)` and `GR:GetMiningSkill()`.
@@ -107,11 +133,16 @@ TOC load order: `Tour.lua`, `GatherRoutes.lua`, `Route.lua`, then display module
 - Offline checks:
   - `python -I tools/check_lua.py`: block depth and per-line paren balance.
   - `python -I tools/free_names.py`: identifiers each file reads without declaring them. Review it after refactors: a removed local still referenced shows up here. This exact bug (`arrive` in Arrow.lua) reached the user's game once.
+  - `python tools/test_loops.py <MiningData.lua> [--png DIR]`: farm-loop planner port. Checks the length window, overlap, the corridor, that straightening never hurts, loops vs whole zone, and the learning shift. The PNGs need Pillow, installed in the user site, so run it **without** `-I` for renders.
+  - **Comparing with hand-made routes:** method.gg's Forever mining guide images were used as the benchmark (Durotar "Razor Hill lap", Elwynn "Goldshire lap", Hinterlands central valley, Hyjal 4 pockets).
   - `tools/test_arrow.py <MiningData.lua>`: arrow angle, plus a 20 Hz real-time walking simulation of `SyncTarget`/`OnNodeGathered`/`EvaluateAdvance`. It runs on all Forever zones in 5 scenarios: mine, walk, sight, detect, jump. **Keep it line-for-line in sync with Arrow.lua.**
 - **The user runs the working copy live** (the addon folder *is* the repo). Anything saved is in game on their next `/reload`, so don't leave half-edited Lua on disk longer than necessary.
 - **CraftersJournal** (installed, by Bruno) has Forever data generated from the client DB2. Its `Data/Mining.lua` holds smelting skill levels; Forever adds Azerothium (smelt 275) and Heavy Thorium (smelt 300). It reads Auctionator prices via `Auctionator.API.v1.GetAuctionPriceByItemID(caller, itemID)`, a possible basis for value-weighted routes. Its `GetProfessionSkill` uses `GetProfessions`/`GetProfessionInfo` like ours.
 
-Roadmap: ~~route builder~~, ~~world map lines~~ (world map confirmed working in game 2026-12-02), ~~minimap lines~~, ~~next-node arrow~~, ~~settings page~~ (last three untested in game), then herbs.
+Roadmap: ~~route builder~~, ~~world map lines~~, ~~minimap lines~~, ~~next-node arrow~~, ~~settings page~~ (all in game; the user playtested), ~~farm loops + learning~~ (v0.2, untested in game). Next ideas:
+- Learn the real ridden path to replace straight lines that cross mountains.
+- Value-weighted routes from Auctionator prices (see CraftersJournal).
+- Herbs.
 
 ## WoW Forever dev notes
 Source: https://wowforeverguides.com/addons/developers (also `/pitfalls`, `/patterns`, `/api-cheatsheet`; `/code-templates` and the `/forever-beacon` sample addon are not yet read). It's a fan site and many claims date from the beta, so check them in game.

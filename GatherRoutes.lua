@@ -9,21 +9,30 @@ _G.GatherRoutes = GatherRoutes
 
 local GatherMate -- set in OnInitialize
 
--- yards per second, for loop-time estimates
-local SPEED_FOOT, SPEED_MOUNT = 7, 7 * 1.6
+-- travel speed presets (yards per second)
+GatherRoutes.SPEEDS = { foot = 7, mount60 = 11.2, mount100 = 14 }
 
+-- Colours avoid every ore icon (copper/gold/yellow/grey): teal route, magenta current leg.
 local defaults = {
 	profile = {
 		nodeType = "Mining",
 		oreFilter = "skill", -- "skill" | "all" | "custom"
 		customOres = {},     -- [nodeID] = true
+		routeMode = "loop",  -- "loop" (best farm loops) | "zone" (every spawn point)
+		loopLength = "medium", -- "short" | "medium" | "long" (GR.LOOP_LENGTHS)
+		loopChoice = {},     -- [zone] = selected candidate index
+		travelSpeed = 11.2,  -- yd/s used for planning (60% ground mount)
+		gatherTime = 5,      -- seconds per node mined (dismount, cast, loot)
+		corridor = 35,       -- yards: side nodes this close to the ring are detours, not stops
 		showWorldMap = true,
 		mapLineWidth = 3,    -- on-screen pixels
-		mapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
+		mapLineColor = { r = 0.2, g = 0.85, b = 1, a = 0.9 },
 		showMinimap = true,
 		minimapLineWidth = 2,
-		minimapLineColor = { r = 1, g = 0.65, b = 0, a = 0.85 },
-		highlightColor = { r = 1, g = 1, b = 0.35, a = 1 }, -- current leg, both maps
+		minimapLineColor = { r = 0.2, g = 0.85, b = 1, a = 0.9 },
+		highlightColor = { r = 1, g = 0.3, b = 0.85, a = 1 }, -- current leg, both maps
+		lineOutline = true,  -- dark casing under route lines
+		nodeGap = true,      -- lines stop short of nodes so icons stay visible
 		showArrow = true,
 		arrowLocked = false,
 		arrowScale = 1,
@@ -34,6 +43,7 @@ local defaults = {
 	global = {
 		learnedObjects = {}, -- [gameObjectID] = true: mining nodes seen while gathering
 		-- savedCVars = { name = original } while detection has changed them
+		learn = { cells = {}, totals = { v = 0, f = 0 }, loops = {} }, -- Stats.lua
 	},
 }
 
@@ -91,8 +101,15 @@ function GatherRoutes:PrintInfo(zone)
 		if n == 0 then
 			self:Print("No nodes match the filter here. Try /groutes ores or /groutes filter all.")
 		else
-			self:Print(string.format("Route: %d stops, %d yards per loop (~%s on foot, ~%s at 60%% mount). Solved in %d ms.",
-				n, math.floor(route.length), fmtMinutes(route.length / SPEED_FOOT), fmtMinutes(route.length / SPEED_MOUNT),
+			for i, c in ipairs(route.candidates) do
+				local label = route.mode == "loop" and string.format("Loop %d", i) or "Whole zone"
+				local measured, mins = self:MeasuredRate(route, c)
+				self:Print(string.format("%s%s: %d stops + %d side nodes, %d yd, ~%s per lap, ~%.1f ores/min%s",
+					i == route.loopIndex and "> " or "  ", label, #c.stops, #c.pickups, math.floor(c.length),
+					fmtMinutes(c.seconds), c.rate,
+					measured and string.format(" (you: %.1f over %d min)", measured, math.floor(mins)) or ""))
+			end
+			self:Print(string.format("Planned in %d ms. /groutes loop next to switch, /groutes length short|medium|long.",
 				math.floor(route.solveMs or 0)))
 		end
 	else
@@ -137,7 +154,13 @@ end
 -- Slash commands
 ---------------------------------------------------------------------------
 local HELP = {
-	"/groutes: route info for this zone",
+	"/groutes: route info for this zone (every loop, estimated and measured ores/min)",
+	"/groutes loop [next|prev|1-3]: switch farm loop",
+	"/groutes mode loop|zone: best farm loops, or one route through every spawn point",
+	"/groutes length short|medium|long: farm loop length (3-5, 6-10, 10-16 min)",
+	"/groutes speed foot|60|100: travel speed used for planning",
+	"/groutes stats: what GatherRoutes has learned, and this session's ores/min",
+	"/groutes replan: re-plan with the latest learned data",
 	"/groutes build: force a full rebuild",
 	"/groutes ores: ores here and whether the filter includes them",
 	"/groutes filter skill|all|custom: choose which ores to route",
@@ -159,6 +182,60 @@ function GatherRoutes:SlashCommand(input)
 	self:ScheduleConfigNotify()
 	if cmd == "config" or cmd == "options" then
 		self:OpenConfig()
+		return
+	elseif cmd == "loop" then
+		local arg = rest and rest:lower() or ""
+		local n = tonumber(arg)
+		local ok
+		if n then
+			ok = self:SelectLoop(zone, n)
+		else
+			ok = self:CycleLoop(arg == "prev" and -1 or 1)
+		end
+		if not ok then self:Print("No farm loops here yet (still planning, or whole-zone mode).") end
+		return
+	elseif cmd == "mode" then
+		local m = rest and rest:lower()
+		if m == "loop" or m == "zone" then
+			self.db.profile.routeMode = m
+			self:Print(m == "loop" and "Route type: best farm loops." or "Route type: whole zone (every spawn point).")
+			self:RequestBuild(zone, true)
+		else
+			self:Print("Usage: /groutes mode loop|zone (current: " .. self.db.profile.routeMode .. ")")
+		end
+		return
+	elseif cmd == "length" then
+		local l = rest and rest:lower()
+		if self.LOOP_LENGTHS[l] then
+			self.db.profile.loopLength = l
+			self:Print("Farm loop length: " .. l .. ".")
+			self:RequestBuild(zone, true)
+		else
+			self:Print("Usage: /groutes length short|medium|long (current: " .. self.db.profile.loopLength .. ")")
+		end
+		return
+	elseif cmd == "speed" then
+		local key = ({ foot = "foot", ["60"] = "mount60", ["100"] = "mount100" })[rest or ""]
+		if key then
+			self.db.profile.travelSpeed = self.SPEEDS[key]
+			self:Print(string.format("Planning speed: %.1f yd/s.", self.SPEEDS[key]))
+			self:RequestBuild(zone, true)
+		else
+			self:Print(string.format("Usage: /groutes speed foot|60|100 (current: %.1f yd/s)", self.db.profile.travelSpeed))
+		end
+		return
+	elseif cmd == "stats" then
+		local spots, visits, finds, p0 = self:LearningSummary()
+		local ores, minutes, rate = self:SessionStats()
+		self:Print(string.format("Learned from %d observations at %d spawn spots: %d%% had a node (planning uses %d%% where a spot is unknown).",
+			visits, spots, visits > 0 and math.floor(finds / visits * 100 + 0.5) or 0, math.floor(p0 * 100 + 0.5)))
+		self:Print(string.format("This session: %d ores in %d active minutes%s.", ores, math.floor(minutes),
+			rate and string.format(" (%.1f ores/min)", rate) or ""))
+		return
+	elseif cmd == "replan" then
+		self:Replan()
+		self:Print("Re-planning with the latest learned data...")
+		self.reportZone = zone
 		return
 	elseif cmd == "arrow" then
 		local p = self.db.profile
